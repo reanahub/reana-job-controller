@@ -314,7 +314,7 @@ def test_get_server_command_uses_flask_in_debug(monkeypatch):
     """Debug mode should keep using the Flask development server."""
     monkeypatch.setenv("FLASK_DEBUG", "true")
 
-    assert _get_server_command() == ["flask", "run", "-h", "0.0.0.0"]
+    assert _get_server_command() == ["flask", "run", "-h", "127.0.0.1"]
 
 
 def test_get_server_command_uses_uwsgi_when_config_present(tmp_path, monkeypatch):
@@ -337,7 +337,7 @@ def test_get_server_command_falls_back_to_flask_without_uwsgi_config(monkeypatch
         Path("/definitely/missing/uwsgi.ini"),
     )
 
-    assert _get_server_command() == ["flask", "run", "-h", "0.0.0.0"]
+    assert _get_server_command() == ["flask", "run", "-h", "127.0.0.1"]
 
 
 def test_main_returns_error_when_execvp_fails(monkeypatch, caplog):

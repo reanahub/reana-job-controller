@@ -224,10 +224,15 @@ def bootstrap_nss_wrapper():
 
 
 def _get_server_command():
-    """Select the job-controller server command for the current runtime."""
+    """Select the job-controller server command for the current runtime.
+
+    The job controller only serves the workflow engine of its own pod, so the
+    Flask development server listens on the loopback interface only, as uwsgi
+    does.
+    """
     flask_debug = os.getenv("FLASK_DEBUG", "").lower() in FLASK_DEBUG_VALUES
     if flask_debug:
-        return ["flask", "run", "-h", "0.0.0.0"]
+        return ["flask", "run", "-h", "127.0.0.1"]
     if UWSGI_CONFIG_PATH.is_file():
         return ["uwsgi", "--ini", str(UWSGI_CONFIG_PATH)]
     LOGGER.info(
@@ -235,7 +240,7 @@ def _get_server_command():
         "server.",
         UWSGI_CONFIG_PATH,
     )
-    return ["flask", "run", "-h", "0.0.0.0"]
+    return ["flask", "run", "-h", "127.0.0.1"]
 
 
 def main():
