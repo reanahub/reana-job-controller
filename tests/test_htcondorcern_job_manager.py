@@ -719,6 +719,21 @@ def test_execute_preserves_unpacked_image_submission(captured_submit):
     assert "MY.WantDocker" not in submit.keys()
 
 
+def test_execute_submits_unpacked_image_wrapper_path_literally(
+    captured_submit, submit_probe
+):
+    """The wrapper of unpacked images must run from the prepared directory."""
+    submit = captured_submit(
+        unpacked_img=True, workflow_workspace="/data/run-$(ClusterId)-" + submit_probe
+    )
+    wrapper_path = captured_submit.manager.wrapper_path
+
+    expanded_submit = legacy_htcondor.Submit({"executable": submit["executable"]})
+    job_ad = next(iter(expanded_submit.jobs(count=1, clusterid=42)))
+
+    assert job_ad["Cmd"] == wrapper_path
+
+
 @pytest.mark.parametrize("unpacked_img", [False, True])
 def test_execute_requests_kerberos_credential(
     captured_submit, unpacked_img, monkeypatch
@@ -804,6 +819,86 @@ def test_execute_rejects_environment_command_injection(captured_submit):
 
     with pytest.raises(ValueError, match="environment"):
         captured_submit(env_vars=env_vars)
+
+
+# --- literal workflow values ------------------------------------------------
+
+SUBMIT_PROBE = "$ENV(REANA_TEST_SUBMIT_PROBE)"
+"""A submit macro that would expand to the job controller's environment."""
+
+
+@pytest.fixture
+def submit_probe(monkeypatch):
+    """Give the probed environment variable a recognisable value."""
+    monkeypatch.setenv("REANA_TEST_SUBMIT_PROBE", "leaked")
+    return SUBMIT_PROBE
+
+
+@pytest.mark.parametrize(
+    "kwargs, command",
+    [
+        ({"job_name": "job-" + SUBMIT_PROBE}, "description"),
+        ({"docker_img": "img:" + SUBMIT_PROBE}, "MY.DockerImage"),
+        ({"htcondor_accounting_group": SUBMIT_PROBE}, "MY.AccountingGroup"),
+        (
+            {"htcondor_requirements": '(Arch =?= "' + SUBMIT_PROBE + '")'},
+            "MY.Requirements",
+        ),
+        ({"env_vars": {"PROBE": SUBMIT_PROBE}}, "environment"),
+        ({"workflow_workspace": "/data/" + SUBMIT_PROBE}, "initialdir"),
+    ],
+)
+def test_execute_submits_workflow_values_literally(
+    captured_submit, submit_probe, kwargs, command
+):
+    """HTCondor must not expand submit macros in workflow values."""
+    submit = captured_submit(**kwargs)
+
+    submitted = submit.expand(command)
+    assert submit_probe in submitted
+    assert "leaked" not in submitted
+
+
+def test_execute_submits_transferred_file_names_literally(
+    captured_submit, submit_probe
+):
+    """Workspace file names in the transfer list must stay literal."""
+    transfer_input_files = "/data/{}.txt,/data/plain.txt".format(submit_probe)
+    with mock.patch.object(
+        htcondorcern_job_manager.HTCondorJobManagerCERN,
+        "_prepare_file_transfer",
+        return_value=transfer_input_files,
+    ):
+        submit = captured_submit()
+
+    assert submit.expand("transfer_input_files") == transfer_input_files
+
+
+def test_execute_job_ad_carries_literal_job_name(captured_submit, submit_probe):
+    """The job's own ClassAd must show the job name as given."""
+    submit = captured_submit(job_name="job-" + submit_probe)
+
+    expanded_submit = legacy_htcondor.Submit(
+        {"executable": "/bin/true", "description": submit["description"]}
+    )
+    job_ad = next(iter(expanded_submit.jobs(count=1)))
+
+    assert job_ad["JobDescription"] == "wf_job-" + submit_probe
+
+
+def test_execute_keeps_reana_submit_macros(captured_submit, submit_probe):
+    """REANA's own macros, such as ``$(ClusterId)``, must still expand."""
+    submit = captured_submit(job_name="job-" + submit_probe)
+
+    assert submit["output"] == "reana_job.$(ClusterId).$(ProcId).out"
+    assert submit["error"] == "reana_job.$(ClusterId).$(ProcId).err"
+
+
+@pytest.mark.parametrize("job_name", ["job-$$(Name)", "job-$(DOLLAR)"])
+def test_execute_rejects_values_that_cannot_stay_literal(captured_submit, job_name):
+    """Values that HTCondor cannot receive literally must be refused."""
+    with pytest.raises(ValueError, match="description.*literally"):
+        captured_submit(job_name=job_name)
 
 
 def test_execute_omits_optional_request_attrs_when_absent(captured_submit):

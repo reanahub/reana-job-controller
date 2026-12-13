@@ -27,7 +27,10 @@ from reana_commons.errors import (
 from reana_db.models import JobStatus
 from reana_commons.k8s.secrets import UserSecrets, UserSecretsStore
 
-from reana_job_controller.errors import ComputingBackendSubmissionError
+from reana_job_controller.errors import (
+    ComputingBackendSubmissionError,
+    ComputingBackendSubmissionValueError,
+)
 from reana_job_controller.job_db import (
     JOB_DB,
     job_exists,
@@ -332,6 +335,10 @@ def create_job():  # noqa
 
     try:
         backend_jod_id = job_obj.execute()
+    except ComputingBackendSubmissionValueError as e:
+        msg = f"Job submission failed. \n{e}"
+        logging.warning(msg)
+        return jsonify({"message": msg}), 400
     except OperationalError as e:
         msg = f"Job submission failed because of DB connection issues. \n{e}"
         logging.error(msg, exc_info=True)

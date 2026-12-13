@@ -18,6 +18,7 @@ from mock import Mock, patch
 from reana_commons.config import REANA_DEFAULT_SNAKEMAKE_ENV_IMAGE
 from reana_commons.job_utils import serialise_job_command
 
+from reana_job_controller.errors import ComputingBackendSubmissionValueError
 from reana_job_controller.job_db import JOB_DB
 
 
@@ -196,6 +197,53 @@ def test_create_job_rejects_unvetted_images(app, job_spec, image):
 
     assert response.status_code == 403
     assert response.json == {"message": f"Image not allowed: {image}"}
+
+
+@patch("reana_job_controller.schemas.REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT", "10")
+@patch(
+    "reana_job_controller.schemas.REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT", "20"
+)
+def test_create_job_refuses_values_the_backend_cannot_submit(
+    app, job_spec, monkeypatch
+):
+    """Values that a backend cannot submit as given must give HTTP 400."""
+    job_spec["compute_backend"] = "test"
+    job_spec["cmd"] = serialise_job_command("ls")
+    job = Mock()
+    job.execute.side_effect = ComputingBackendSubmissionValueError(
+        "HTCondor submit command 'description' contains a value that cannot be "
+        "submitted literally, such as '$$'"
+    )
+    monkeypatch.setitem(
+        app.config,
+        "REANA_VETTED_CONTAINER_IMAGES",
+        {"enabled": False, "allowlist": []},
+    )
+    monkeypatch.setitem(app.config, "SUPPORTED_COMPUTE_BACKENDS", ["test"])
+    monkeypatch.setitem(
+        app.config, "COMPUTE_BACKENDS", {"test": lambda: Mock(return_value=job)}
+    )
+
+    with (
+        patch(
+            "reana_job_controller.rest.get_cached_user_secrets",
+            return_value={},
+        ),
+        patch(
+            "reana_job_controller.rest.job_creation_condition.start_creation",
+            return_value=True,
+        ),
+        patch("reana_job_controller.rest.job_creation_condition.stop_creation"),
+        app.test_client() as client,
+    ):
+        response = client.post(
+            url_for("jobs.create_job"),
+            content_type="application/json",
+            data=json.dumps(job_spec),
+        )
+
+    assert response.status_code == 400
+    assert "'description'" in response.json["message"]
 
 
 @pytest.mark.parametrize(

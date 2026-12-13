@@ -22,6 +22,7 @@ from reana_db.models import Workflow
 from retrying import retry
 from reana_commons.config import HTCONDOR_JOB_FLAVOURS
 
+from reana_job_controller.errors import ComputingBackendSubmissionValueError
 from reana_job_controller.job_manager import JobManager
 from reana_job_controller.schemas import htcondor_quantity_to_unit
 from reana_job_controller.utils import initialize_krb5_token
@@ -48,6 +49,21 @@ class HTCondorJobManagerCERN(JobManager):
         "yadage": {"_yadage"},
     }
     KRB5_FILE_CACHE_SUFFIXES = (".cc", ".cc.tmp")
+    LITERAL_SUBMIT_COMMANDS = (
+        "description",
+        "environment",
+        "executable",
+        "initialdir",
+        "transfer_input_files",
+        "MY.DockerImage",
+        "MY.AccountingGroup",
+        "MY.Requirements",
+    )
+    """Submit commands whose values carry workflow data, such as workflow and
+    step names, environment variables, workspace paths (including the wrapper
+    of unpacked images), images, accounting groups and requirements. HTCondor
+    must receive these values literally.
+    """
 
     MAX_NUM_RETRIES = 3
     """Maximum number of tries used for getting schedd, job submission and
@@ -265,6 +281,7 @@ class HTCondorJobManagerCERN(JobManager):
             if self.kerberos:
                 submit_description["MY.SendCredential"] = "True"
             self._validate_submit_description(submit_description)
+            self._keep_submit_values_literal(submit_description)
             submit = htcondor.Submit(submit_description)  # noqa: F821
             future = current_app.htcondor_executor.submit(self._submit, submit)
             return future.result()
@@ -327,10 +344,36 @@ class HTCondorJobManagerCERN(JobManager):
         forbidden_characters = ("\n", "\r", "\x00")
         for command, value in submit_description.items():
             if any(character in value for character in forbidden_characters):
-                raise ValueError(
+                raise ComputingBackendSubmissionValueError(
                     "HTCondor submit command {!r} contains a line break or "
                     "null byte".format(command)
                 )
+
+    @classmethod
+    def _keep_submit_values_literal(cls, submit_description):
+        """Write workflow values so that HTCondor submits them literally.
+
+        HTCondor expands submit macros, such as ``$ENV(NAME)`` or ``$(NAME)``,
+        in submit command values, using the job controller's environment and
+        configuration. Write each ``$`` in workflow values as ``$(DOLLAR)``,
+        which HTCondor turns back into ``$`` after expanding macros, and refuse
+        the rare values, such as ones containing ``$$``, that cannot be
+        written literally this way.
+        """
+        for command in cls.LITERAL_SUBMIT_COMMANDS:
+            value = submit_description.get(command)
+            if not value or "$" not in value:
+                continue
+            literal_value = value.replace("$", "$(DOLLAR)")
+            submitted_value = htcondor.Submit(  # noqa: F821
+                {"value": literal_value}
+            ).expand("value")
+            if submitted_value != value:
+                raise ComputingBackendSubmissionValueError(
+                    "HTCondor submit command {!r} contains a value that cannot "
+                    "be submitted literally, such as '$$'".format(command)
+                )
+            submit_description[command] = literal_value
 
     def _get_workflow(self):
         """Get workflow from db."""
