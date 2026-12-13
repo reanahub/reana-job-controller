@@ -256,6 +256,14 @@ SLURM_HEADNODE_GSS_HOSTNAME = os.getenv("SLURM_GSS_HOSTNAME")
 SLURM_HEADNODE_PORT = os.getenv("SLURM_CLUSTER_PORT", "22")
 """Port of SLURM head node."""
 
+SLURM_HEADNODE_HOST_KEYS = os.getenv("SLURM_HOST_KEYS", "")
+"""Accepted SSH host keys of the SLURM head node, one per line.
+
+Each line is a public key, such as ``ecdsa-sha2-nistp256 AAAA...``, optionally
+preceded by host names as in the output of ``ssh-keyscan``. If set, connections
+to a head node presenting any other key are refused. The keys apply to all the
+nodes behind ``SLURM_HOSTNAME``. If empty, any host key is accepted."""
+
 SLURM_PARTITION = os.getenv("SLURM_PARTITION", "photon")
 """Default slurm partition."""
 

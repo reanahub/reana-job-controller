@@ -17,6 +17,7 @@ from reana_job_controller.job_manager import JobManager
 from reana_job_controller.utils import SSHClient, initialize_krb5_token
 from reana_job_controller.config import (
     SLURM_HEADNODE_GSS_HOSTNAME,
+    SLURM_HEADNODE_HOST_KEYS,
     SLURM_HEADNODE_HOSTNAME,
     SLURM_HEADNODE_PORT,
     SLURM_PARTITION,
@@ -133,6 +134,7 @@ class SlurmJobManagerCERN(JobManager):
         self.slurm_connection = SSHClient(
             hostname=SLURM_HEADNODE_HOSTNAME,
             gss_host=SLURM_HEADNODE_GSS_HOSTNAME,
+            host_keys=SLURM_HEADNODE_HOST_KEYS,
             port=SLURM_HEADNODE_PORT,
             timeout=SLURM_SSH_TIMEOUT,
             banner_timeout=SLURM_SSH_BANNER_TIMEOUT,

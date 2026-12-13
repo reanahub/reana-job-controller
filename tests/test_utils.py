@@ -6,10 +6,13 @@
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
 
+import base64
 import logging
 from unittest import mock
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import reana_job_controller.utils as utils
 from reana_job_controller.config import SLURM_PARTITION
@@ -101,6 +104,7 @@ def test_ssh_client_uses_resolved_ipv4_for_connection_and_hostname_for_gss():
         port=22,
         timeout=None,
         auth_strategy=None,
+        disabled_algorithms=None,
     )
 
 
@@ -141,6 +145,7 @@ def test_ssh_client_uses_reverse_dns_name_for_gss_when_available():
         port=22,
         timeout=None,
         auth_strategy=None,
+        disabled_algorithms=None,
     )
 
 
@@ -184,7 +189,126 @@ def test_ssh_client_prefers_explicit_gss_host():
         port=22,
         timeout=None,
         auth_strategy=None,
+        disabled_algorithms=None,
     )
+
+
+def _connect_ssh_client(**kwargs):
+    """Create an SSHClient with real Paramiko host key handling."""
+    import paramiko
+
+    ssh_client = paramiko.SSHClient()
+    with (
+        mock.patch.object(paramiko, "SSHClient", return_value=ssh_client),
+        mock.patch.object(ssh_client, "connect") as connect,
+        mock.patch.object(
+            utils.socket,
+            "gethostbyname_ex",
+            return_value=("slurm.example.org", [], ["10.0.0.12"]),
+        ),
+        mock.patch.object(utils.socket, "getfqdn", return_value="10.0.0.12"),
+    ):
+        utils.SSHClient.__closure__[1].cell_contents.clear()
+        try:
+            utils.SSHClient(hostname="slurm.example.org", port="22", **kwargs)
+        finally:
+            utils.SSHClient.__closure__[1].cell_contents.clear()
+    return ssh_client, connect
+
+
+def _ed25519_host_key():
+    """Generate an Ed25519 host key line and its Paramiko key."""
+    import paramiko
+
+    line = (
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(
+            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+        )
+        .decode()
+    )
+    key = paramiko.PKey.from_type_string(
+        "ssh-ed25519", base64.b64decode(line.split()[1])
+    )
+    return line, key
+
+
+def test_ssh_client_accepts_any_host_key_by_default():
+    """Test SSHClient keeps accepting any host key when none are configured."""
+    import paramiko
+
+    ssh_client, connect = _connect_ssh_client()
+
+    assert isinstance(ssh_client._policy, paramiko.AutoAddPolicy)
+    connect.assert_called_once()
+    assert connect.call_args.kwargs["disabled_algorithms"] is None
+
+
+def test_ssh_client_accepts_only_configured_host_keys():
+    """Test SSHClient accepts every configured host key and rejects others."""
+    import paramiko
+
+    ecdsa_key = paramiko.ECDSAKey.generate()
+    ed25519_line, ed25519_key = _ed25519_host_key()
+    rotated_ed25519_line, rotated_ed25519_key = _ed25519_host_key()
+    _, unknown_ed25519_key = _ed25519_host_key()
+    host_keys = "\n".join(
+        [
+            "# slurm.example.org:22 SSH-2.0-OpenSSH_10.3",
+            f"slurm.example.org ecdsa-sha2-nistp256 {ecdsa_key.get_base64()}",
+            "",
+            f"{ed25519_line} slurm head node",
+            f"slurm.example.org,10.0.0.12 {rotated_ed25519_line}",
+        ]
+    )
+
+    ssh_client, connect = _connect_ssh_client(host_keys=host_keys)
+
+    assert not ssh_client.get_host_keys().keys()
+    for key in (ecdsa_key, ed25519_key, rotated_ed25519_key):
+        ssh_client._policy.missing_host_key(ssh_client, "10.0.0.12", key)
+    with pytest.raises(paramiko.SSHException, match="not among the accepted"):
+        ssh_client._policy.missing_host_key(
+            ssh_client, "10.0.0.12", unknown_ed25519_key
+        )
+    disabled = connect.call_args.kwargs["disabled_algorithms"]["keys"]
+    assert "ecdsa-sha2-nistp256" not in disabled
+    assert "ssh-ed25519" not in disabled
+    assert {"ecdsa-sha2-nistp384", "rsa-sha2-512", "ssh-rsa"} <= set(disabled)
+
+
+def test_ssh_client_negotiates_rsa_host_keys_without_sha1():
+    """Test SSHClient negotiates a pinned RSA key with SHA-2 signatures only."""
+    import paramiko
+
+    rsa_key = paramiko.RSAKey.generate(2048)
+
+    ssh_client, connect = _connect_ssh_client(
+        host_keys=f"ssh-rsa {rsa_key.get_base64()}"
+    )
+
+    disabled = connect.call_args.kwargs["disabled_algorithms"]["keys"]
+    assert "rsa-sha2-512" not in disabled
+    assert "rsa-sha2-256" not in disabled
+    assert {"ssh-rsa", "ssh-ed25519"} <= set(disabled)
+
+
+@pytest.mark.parametrize(
+    "host_keys,error",
+    [
+        ("ssh-ed25519 abc", "Invalid SSH host key: ssh-ed25519 abc"),
+        ("# no keys here", "No SSH host keys found"),
+        (
+            f"@revoked slurm.example.org {_ed25519_host_key()[0]}",
+            "Unsupported SSH host key marker: @revoked",
+        ),
+    ],
+)
+def test_ssh_client_rejects_invalid_host_keys(host_keys, error):
+    """Test SSHClient refuses to start with malformed host keys."""
+    with pytest.raises(ValueError, match=error):
+        _connect_ssh_client(host_keys=host_keys)
 
 
 def test_ssh_client_exec_command_raises_remote_errors():

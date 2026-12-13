@@ -8,6 +8,7 @@
 
 """Job controller utils."""
 
+import base64
 import csv
 import logging
 import os
@@ -257,8 +258,13 @@ class SSHClient:
         auth_timeout=None,
         auth_strategy=None,
         gss_host=None,
+        host_keys=None,
     ):
-        """Initialize ssh client."""
+        """Initialize ssh client.
+
+        :param host_keys: Accepted host keys of the server, one per line, in
+            the format of ``ssh-keyscan``. If empty, any host key is accepted.
+        """
         self.gss_host = gss_host or hostname
         if hostname:
             # resolve IPv4 address of DNS load-balanced Slurm nodes to ease connection troubles
@@ -279,8 +285,73 @@ class SSHClient:
         self.auth_timeout = auth_timeout
         self.auth_strategy = auth_strategy
         self.ssh_client = self.paramiko.SSHClient()
-        self.ssh_client.set_missing_host_key_policy(self.paramiko.AutoAddPolicy())
+        self.disabled_algorithms = None
+        if host_keys:
+            self._trust_host_keys(host_keys)
+        else:
+            self.ssh_client.set_missing_host_key_policy(self.paramiko.AutoAddPolicy())
         self.establish_connection()
+
+    def _trust_host_keys(self, host_keys):
+        """Accept only the given host keys for the server.
+
+        The keys are checked by public key rather than by host name, so that
+        they cover all the nodes behind a load-balanced host name. Only the host
+        key algorithms of the given keys are negotiated, so that the server
+        presents one of them.
+        """
+        accepted_keys = []
+        for line in host_keys.splitlines():
+            key = self._parse_host_key(line)
+            if key is not None:
+                accepted_keys.append(key)
+        if not accepted_keys:
+            raise ValueError("No SSH host keys found.")
+        accepted = {(key.get_name(), key.asbytes()) for key in accepted_keys}
+        paramiko = self.paramiko
+
+        class AcceptedHostKeysPolicy(paramiko.MissingHostKeyPolicy):
+            def missing_host_key(self, client, hostname, key):
+                if (key.get_name(), key.asbytes()) not in accepted:
+                    raise paramiko.SSHException(
+                        f"Host key {key.get_name()} {key.fingerprint} of server "
+                        f"{hostname} is not among the accepted host keys."
+                    )
+
+        # Negotiate RSA keys with SHA-2 signatures only, never with SHA-1.
+        algorithms = {
+            algorithm
+            for key in accepted_keys
+            for algorithm in (
+                ("rsa-sha2-512", "rsa-sha2-256")
+                if key.get_name() == "ssh-rsa"
+                else (key.get_name(),)
+            )
+        }
+        self.disabled_algorithms = {
+            "keys": [
+                algorithm
+                for algorithm in self.paramiko.Transport._preferred_keys
+                if algorithm not in algorithms
+            ]
+        }
+        self.ssh_client.set_missing_host_key_policy(AcceptedHostKeysPolicy())
+
+    def _parse_host_key(self, line):
+        """Parse a host key line, skipping any host names and comments."""
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            return None
+        if fields[0].startswith("@"):
+            raise ValueError(f"Unsupported SSH host key marker: {line.strip()}")
+        for key_type, key_data in zip(fields, fields[1:]):
+            try:
+                return self.paramiko.PKey.from_type_string(
+                    key_type, base64.b64decode(key_data, validate=True)
+                )
+            except Exception:
+                continue
+        raise ValueError(f"Invalid SSH host key: {line.strip()}")
 
     def establish_connection(self):
         """Establish the connection."""
@@ -297,6 +368,7 @@ class SSHClient:
             port=self.port,
             timeout=self.timeout,
             auth_strategy=self.auth_strategy,
+            disabled_algorithms=self.disabled_algorithms,
         )
 
     def exec_command(self, command):
