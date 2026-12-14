@@ -16,6 +16,7 @@ import threading
 
 import marshmallow
 from flask import Blueprint, current_app, jsonify, request
+from kombu import Connection
 from sqlalchemy.exc import OperationalError
 from reana_commons.errors import (
     REANAKubernetesMemoryLimitExceeded,
@@ -25,8 +26,10 @@ from reana_commons.errors import (
     REANAKubernetesUIDBelowMinimum,
 )
 
-from reana_db.models import JobStatus
+from reana_db.models import JobStatus, RunStatus
+from reana_commons.config import MQ_CONNECTION_STRING
 from reana_commons.k8s.secrets import UserSecrets, UserSecretsStore
+from reana_commons.publisher import WorkflowStatusPublisher
 
 from reana_job_controller.errors import (
     ComputingBackendSubmissionError,
@@ -112,6 +115,33 @@ class JobCreationCondition:
 
 
 job_creation_condition = JobCreationCondition()
+
+
+WORKFLOW_STATUSES = {status.value for status in RunStatus}
+"""Values of the workflow statuses that workflow engines may publish."""
+
+FINAL_WORKFLOW_STATUSES = {
+    RunStatus.finished.value,
+    RunStatus.failed.value,
+    RunStatus.stopped.value,
+}
+"""Values of the workflow statuses that end a workflow run."""
+
+workflow_status_relayed = threading.Event()
+"""Set once a status of the current workflow has been published."""
+
+final_workflow_status_relayed = threading.Event()
+"""Set once a final status of the current workflow has been published."""
+
+
+def _wait_for_final_workflow_status():
+    """Wait for the final workflow status, if the workflow engine relays its status.
+
+    A workflow engine terminated together with the job controller publishes its
+    final status through the job controller, which keeps serving meanwhile.
+    """
+    if workflow_status_relayed.is_set():
+        final_workflow_status_relayed.wait(timeout=config.WORKFLOW_STATUS_SHUTDOWN_WAIT)
 
 
 def _check_current_workflow(workflow_uuid, workflow_workspace):
@@ -571,6 +601,152 @@ def delete_job(job_id):  # noqa
         return jsonify({"message": "The job {} doesn't exist".format(job_id)}), 404
 
 
+@blueprint.route("/workflow_status", methods=["POST"])
+def publish_workflow_status():
+    r"""Publish a status event of the current workflow.
+
+    ---
+    post:
+      summary: Publishes a status event of the current workflow.
+      description: >-
+        This resource passes the status, logs and progress of the current
+        workflow, as reported by its workflow engine, on to the workflow
+        controller.
+      operationId: publish_workflow_status
+      consumes:
+       - application/json
+      produces:
+       - application/json
+      parameters:
+       - name: workflow_status
+         in: body
+         description: Status event of the current workflow.
+         required: true
+         schema:
+           type: object
+           required:
+             - workflow_uuid
+             - status
+           properties:
+             workflow_uuid:
+               type: string
+             status:
+               type: integer
+             logs:
+               type: string
+             message:
+               description: >-
+                 Progress of the workflow as an object, or a description of a
+                 failure as a string.
+      responses:
+        200:
+          description: Request succeeded. The status event has been published.
+          schema:
+            type: object
+            properties:
+              message:
+                type: string
+          examples:
+            application/json:
+              {"message": "Workflow status published."}
+        400:
+          description: Request failed. The status event is malformed.
+          schema:
+            type: object
+            properties:
+              message:
+                type: string
+        403:
+          description: >-
+            Request failed. The status event does not belong to the current
+            workflow.
+          schema:
+            type: object
+            properties:
+              message:
+                type: string
+        503:
+          description: Request failed. The status event could not be published.
+          schema:
+            type: object
+            properties:
+              message:
+                type: string
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"message": "The status event must be a JSON object."}), 400
+    workflow_uuid = body.get("workflow_uuid")
+    status = body.get("status")
+    logs = body.get("logs")
+    if logs is None:
+        logs = ""
+    # Some workflow engines describe failures in a string message.
+    message = body.get("message")
+    if (
+        not isinstance(workflow_uuid, str)
+        or not isinstance(status, int)
+        or isinstance(status, bool)
+        or status not in WORKFLOW_STATUSES
+        or not isinstance(logs, str)
+        or not (message is None or isinstance(message, (dict, str)))
+    ):
+        return jsonify({"message": "The status event is malformed."}), 400
+
+    current_uuid = os.getenv("REANA_WORKFLOW_UUID")
+    if not current_uuid:
+        return (
+            jsonify(
+                {"message": "The job controller does not know the current workflow."}
+            ),
+            403,
+        )
+    if workflow_uuid != current_uuid:
+        return (
+            jsonify(
+                {"message": "The status event does not belong to the current workflow."}
+            ),
+            403,
+        )
+
+    publisher = None
+    try:
+        # Publish to the message broker whatever the environment of this
+        # container, once and quickly, as the workflow engine retries.
+        publisher = WorkflowStatusPublisher(
+            connection=Connection(
+                MQ_CONNECTION_STRING,
+                connect_timeout=5,
+                # Connect once too, rather than retrying the connection.
+                transport_options={
+                    "max_retries": 0,
+                    "read_timeout": 5,
+                    "write_timeout": 5,
+                },
+            ),
+            max_retries=0,
+        )
+        publisher.publish_workflow_status(
+            current_uuid, status, logs=logs, message=message
+        )
+    except Exception:
+        logging.exception("Could not publish the status of the current workflow.")
+        return (
+            jsonify({"message": "The workflow status could not be published."}),
+            503,
+        )
+    finally:
+        if publisher:
+            try:
+                publisher.close()
+            except Exception:
+                logging.exception("Could not close the message broker connection.")
+    workflow_status_relayed.set()
+    if status in FINAL_WORKFLOW_STATUSES:
+        final_workflow_status_relayed.set()
+    return jsonify({"message": "Workflow status published."}), 200
+
+
 @blueprint.route("/shutdown", methods=["GET"])
 def shutdown():
     r"""Stop reana-job-controller.
@@ -647,6 +823,7 @@ def shutdown():
                 logging.exception(f"Could not stop job {job_id} ({backend_job_id})")
                 failed_to_stop.append((job_id))
 
+    _wait_for_final_workflow_status()
     if failed_to_stop:
         return (
             jsonify({"message": "Could not stop jobs " + ", ".join(failed_to_stop)}),

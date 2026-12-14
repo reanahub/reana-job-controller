@@ -8,6 +8,7 @@
 
 """REST API test for REANA-Job-Controller."""
 
+import inspect
 import json
 import uuid
 
@@ -453,3 +454,178 @@ def test_create_job_allows_vetted_images(app, job_spec, monkeypatch, vetting_con
 
     assert response.status_code == 400
     assert response.json == {"message": "Cannot create new jobs, shutting down"}
+
+
+@pytest.fixture
+def status_publisher():
+    """Mock the publisher of workflow status events, with no status relayed yet."""
+    from reana_job_controller import rest
+
+    rest.workflow_status_relayed.clear()
+    rest.final_workflow_status_relayed.clear()
+    with patch("reana_job_controller.rest.WorkflowStatusPublisher") as publisher_class:
+        yield publisher_class
+    rest.workflow_status_relayed.clear()
+    rest.final_workflow_status_relayed.clear()
+
+
+def _post_workflow_status(app, body):
+    """Post a workflow status event to the job controller."""
+    with app.test_client() as client:
+        return client.post(
+            url_for("jobs.publish_workflow_status"),
+            data=body if isinstance(body, str) else json.dumps(body),
+            content_type="application/json",
+        )
+
+
+@pytest.mark.parametrize(
+    "logs, message, published_logs",
+    [
+        ("done", {"progress": {"total": {"total": 1, "job_ids": []}}}, "done"),
+        (None, "Job submission failed for step: error", ""),
+    ],
+)
+def test_publish_workflow_status(app, status_publisher, logs, message, published_logs):
+    """Publish a status event of the current workflow to the message broker."""
+    response = _post_workflow_status(
+        app,
+        {
+            "workflow_uuid": "workflow_uuid",
+            "status": 3,
+            "logs": logs,
+            "message": message,
+        },
+    )
+
+    assert response.status_code == 200
+    assert "connection" in status_publisher.call_args.kwargs
+    assert status_publisher.call_args.kwargs["max_retries"] == 0
+    publisher = status_publisher.return_value
+    publisher.publish_workflow_status.assert_called_once_with(
+        "workflow_uuid", 3, logs=published_logs, message=message
+    )
+    publisher.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not JSON",
+        [],
+        {"status": 1},
+        {"workflow_uuid": None, "status": 1},
+        {"workflow_uuid": "workflow_uuid"},
+        {"workflow_uuid": "workflow_uuid", "status": "2"},
+        {"workflow_uuid": "workflow_uuid", "status": True},
+        {"workflow_uuid": "workflow_uuid", "status": 99},
+        {"workflow_uuid": "workflow_uuid", "status": []},
+        {"workflow_uuid": "workflow_uuid", "status": {}},
+        {"workflow_uuid": "workflow_uuid", "status": 1, "logs": 0},
+        {"workflow_uuid": "workflow_uuid", "status": 1, "logs": False},
+        {"workflow_uuid": "workflow_uuid", "status": 1, "logs": []},
+        {"workflow_uuid": "workflow_uuid", "status": 1, "message": []},
+    ],
+)
+def test_publish_workflow_status_refuses_malformed_events(app, status_publisher, body):
+    """Refuse status events that are not well formed."""
+    response = _post_workflow_status(app, body)
+    assert response.status_code == 400
+    status_publisher.assert_not_called()
+
+
+def test_publish_workflow_status_of_another_workflow(
+    app, status_publisher, monkeypatch
+):
+    """Refuse status events of other workflows, or with no current workflow."""
+    event = {"workflow_uuid": "another_workflow_uuid", "status": 3}
+    assert _post_workflow_status(app, event).status_code == 403
+
+    monkeypatch.delenv("REANA_WORKFLOW_UUID")
+    event["workflow_uuid"] = "workflow_uuid"
+    assert _post_workflow_status(app, event).status_code == 403
+    status_publisher.assert_not_called()
+
+
+@pytest.mark.parametrize("failing", ["create", "publish"])
+def test_publish_workflow_status_reports_broker_errors(app, status_publisher, failing):
+    """Report status events that could not be published to the message broker."""
+    if failing == "create":
+        status_publisher.side_effect = OSError("no broker connection")
+    else:
+        publisher = status_publisher.return_value
+        publisher.publish_workflow_status.side_effect = OSError("broker unavailable")
+    response = _post_workflow_status(
+        app, {"workflow_uuid": "workflow_uuid", "status": 1}
+    )
+    assert response.status_code == 503
+
+
+def test_publish_workflow_status_despite_close_errors(app, status_publisher):
+    """Report a published status event even if closing the connection fails."""
+    status_publisher.return_value.close.side_effect = OSError("already closed")
+    response = _post_workflow_status(
+        app, {"workflow_uuid": "workflow_uuid", "status": 1}
+    )
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "statuses, waits",
+    [([], False), ([1], True), ([1, 3], True)],
+)
+def test_shutdown_waits_for_final_workflow_status(
+    app, status_publisher, monkeypatch, statuses, waits
+):
+    """Keep serving at shutdown until the relayed workflow status is final."""
+    from reana_job_controller import rest
+
+    for status in statuses:
+        event = {"workflow_uuid": "workflow_uuid", "status": status}
+        assert _post_workflow_status(app, event).status_code == 200
+    monkeypatch.setattr(rest.config, "WORKFLOW_STATUS_SHUTDOWN_WAIT", 7)
+    with (
+        patch.object(rest.final_workflow_status_relayed, "wait") as wait,
+        patch("reana_job_controller.rest.retrieve_all_jobs", return_value=[]),
+    ):
+        with app.test_client() as client:
+            assert client.get(url_for("jobs.shutdown")).status_code == 200
+    if waits:
+        wait.assert_called_once_with(timeout=7)
+    else:
+        wait.assert_not_called()
+    assert rest.final_workflow_status_relayed.is_set() == (3 in statuses)
+
+
+def test_publish_workflow_status_after_shutdown(app, status_publisher):
+    """Relay the final workflow status while the job controller shuts down."""
+    with patch("reana_job_controller.rest.retrieve_all_jobs", return_value=[]):
+        with app.test_client() as client:
+            assert client.get(url_for("jobs.shutdown")).status_code == 200
+    response = _post_workflow_status(
+        app, {"workflow_uuid": "workflow_uuid", "status": 3}
+    )
+    assert response.status_code == 200
+
+
+def test_publish_workflow_status_connects_to_the_broker_once(app):
+    """Answer at once when the message broker refuses connections."""
+    from kombu.transport import pyamqp
+    from reana_commons.publisher import BasePublisher
+
+    if "max_retries" not in inspect.signature(BasePublisher.__init__).parameters:
+        pytest.skip("reana-commons does not let publishers set their retries")
+    with (
+        patch.object(
+            pyamqp.Transport,
+            "establish_connection",
+            side_effect=ConnectionRefusedError("refused"),
+        ) as establish_connection,
+        patch("kombu.utils.functional.sleep") as sleep,
+    ):
+        response = _post_workflow_status(
+            app, {"workflow_uuid": "workflow_uuid", "status": 1}
+        )
+    assert response.status_code == 503
+    assert establish_connection.call_count == 1
+    sleep.assert_not_called()

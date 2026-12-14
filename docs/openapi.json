@@ -497,6 +497,99 @@
         },
         "summary": "Stop reana-job-controller"
       }
+    },
+    "/workflow_status": {
+      "post": {
+        "consumes": [
+          "application/json"
+        ],
+        "description": "This resource passes the status, logs and progress of the current workflow, as reported by its workflow engine, on to the workflow controller.",
+        "operationId": "publish_workflow_status",
+        "parameters": [
+          {
+            "description": "Status event of the current workflow.",
+            "in": "body",
+            "name": "workflow_status",
+            "required": true,
+            "schema": {
+              "properties": {
+                "logs": {
+                  "type": "string"
+                },
+                "message": {
+                  "description": "Progress of the workflow as an object, or a description of a failure as a string."
+                },
+                "status": {
+                  "type": "integer"
+                },
+                "workflow_uuid": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "workflow_uuid",
+                "status"
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "responses": {
+          "200": {
+            "description": "Request succeeded. The status event has been published.",
+            "examples": {
+              "application/json": {
+                "message": "Workflow status published."
+              }
+            },
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "400": {
+            "description": "Request failed. The status event is malformed.",
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "403": {
+            "description": "Request failed. The status event does not belong to the current workflow.",
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "503": {
+            "description": "Request failed. The status event could not be published.",
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          }
+        },
+        "summary": "Publishes a status event of the current workflow."
+      }
     }
   },
   "swagger": "2.0"

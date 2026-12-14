@@ -32,6 +32,16 @@ during the execution of a single workflow."""
 CACHE_ENABLED = False
 """Determines if jobs caching is enabled."""
 
+WORKFLOW_STATUS_SHUTDOWN_WAIT = float(
+    os.getenv("REANA_JOB_CONTROLLER_SHUTDOWN_STATUS_WAIT", "60")
+)
+"""Seconds that the job controller waits at shutdown for the final workflow status.
+
+A workflow engine terminated together with the job controller publishes its
+final status through the job controller, which keeps serving meanwhile. The
+default matches the time within which workflow engines send a status event.
+A shorter termination grace period of the pod ends the wait earlier."""
+
 DASK_SCHEDULER_URI = os.getenv("DASK_SCHEDULER_URI", "tcp://127.0.0.1:8080")
 """Address of the Dask Scheduler."""
 
