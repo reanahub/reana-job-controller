@@ -173,3 +173,22 @@ def mocked_job_managers():
         "reana_job_controller.job_monitor." "COMPUTE_BACKENDS", job_managers
     ):
         yield job_managers
+
+
+@pytest.fixture
+def workspace_with_links(tmp_path):
+    """A workspace with files, links and a FIFO, next to an outside file."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("OUTSIDE-WORKSPACE\n")
+    workspace = tmp_path / "workspace"
+    (workspace / "code").mkdir(parents=True)
+    (workspace / "code" / "analysis.py").write_text("print('analysis')\n")
+    (workspace / "data.txt").write_text("data\n")
+    (workspace / "inside-link").symlink_to("code/analysis.py")
+    (workspace / "absolute-inside-link").symlink_to(workspace / "data.txt")
+    (workspace / "outside-link").symlink_to(outside / "secret")
+    (workspace / "outside-dir").symlink_to(outside)
+    (workspace / "code" / "up-link").symlink_to("../../outside/secret")
+    os.mkfifo(str(workspace / "fifo"))
+    return str(workspace), str(outside)

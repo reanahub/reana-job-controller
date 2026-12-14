@@ -10,10 +10,13 @@
 
 import base64
 import csv
+import errno
+import fcntl
 import logging
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 from logging import Formatter, LogRecord
@@ -21,6 +24,7 @@ from logging import Formatter, LogRecord
 from io import StringIO
 from typing import List, Tuple
 
+from reana_commons import workspace as workspace_utils
 from reana_commons.config import REANA_USER_SECRET_MOUNT_PATH
 from reana_db.database import Session
 from reana_db.models import Workflow
@@ -386,3 +390,170 @@ class SSHClient:
                 exc_info=True,
             )
             raise
+
+
+def open_regular_file(fd, mode):
+    """Return a file object for a descriptor of a regular file, or raise.
+
+    Workspace files are opened with ``O_NONBLOCK``, so that a FIFO cannot block
+    the job controller; the flag is cleared again for regular files.
+    """
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Not a regular file.")
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, mode)
+
+
+def is_refused_symlink(error):
+    """Return whether an error means that a symbolic link was refused."""
+    return isinstance(error, OSError) and error.errno == errno.ELOOP
+
+
+def read_workspace_text(workspace, relative_path):
+    """Read a text file of the workspace without following symbolic links."""
+    with workspace_utils.open_file(workspace, relative_path, "rb") as text_file:
+        return text_file.read().decode("utf-8", errors="replace")
+
+
+def walk_workspace(workspace, visit):
+    """Call ``visit`` for every workspace entry, never following symbolic links.
+
+    Directories are opened relative to their parent with ``O_NOFOLLOW``.
+    ``visit`` gets the descriptor of the directory holding the entry, the
+    entry's workspace-relative path, the ``os.DirEntry``, and whether the entry
+    is a directory, which is visited before its content.
+    """
+    root_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        _walk_workspace_directory(root_fd, "", visit)
+    finally:
+        os.close(root_fd)
+
+
+def _walk_workspace_directory(dir_fd, relative_dir, visit):
+    """Visit the entries of an open workspace directory, recursively."""
+    with os.scandir(dir_fd) as scanned:
+        entries = list(scanned)
+    for entry in entries:
+        relative_path = os.path.join(relative_dir, entry.name)
+        if not entry.is_dir(follow_symlinks=False):
+            visit(dir_fd, relative_path, entry, False)
+            continue
+        visit(dir_fd, relative_path, entry, True)
+        try:
+            child_fd = os.open(
+                entry.name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
+        except OSError as error:
+            # Skip only a directory that was removed or replaced meanwhile.
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            logging.warning("Skipping workspace entry %s: %s", relative_path, error)
+            continue
+        try:
+            _walk_workspace_directory(child_fd, relative_path, visit)
+        finally:
+            os.close(child_fd)
+
+
+def symlink_target_in_workspace(workspace, relative_dir, target):
+    """Return where a workspace symbolic link points, or None if it leaves it.
+
+    :returns: The workspace-relative path of the target, resolved lexically.
+    """
+    if os.path.isabs(target):
+        resolved = os.path.normpath(target)
+        root = os.path.normpath(workspace)
+        if resolved != root and not resolved.startswith(root + os.sep):
+            return None
+        relative_target = os.path.relpath(resolved, root)
+    else:
+        relative_target = os.path.normpath(os.path.join(relative_dir, target))
+    if relative_target == os.pardir or relative_target.startswith(os.pardir + os.sep):
+        return None
+    return relative_target
+
+
+def replace_workspace_symlink(workspace, relative_path, target):
+    """Make a workspace entry a symbolic link to ``target``, never following links.
+
+    An existing link with the same target is kept. Any other file is replaced,
+    but not a directory, which is reported with ``IsADirectoryError``.
+    """
+    relative_dir, name = os.path.split(relative_path)
+    if name in ("", os.curdir, os.pardir):
+        raise ValueError("Invalid workspace path {!r}.".format(relative_path))
+    if relative_dir:
+        workspace_utils.makedirs(workspace, relative_dir)
+    dir_fd = workspace_utils.open_fd(workspace, relative_dir)
+    try:
+        try:
+            if os.readlink(name, dir_fd=dir_fd) == target:
+                return
+        except OSError:
+            pass
+        temporary_name = ".reana-{}".format(os.urandom(8).hex())
+        os.symlink(target, temporary_name, dir_fd=dir_fd)
+        try:
+            os.replace(temporary_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def replace_workspace_file(workspace, relative_path, write):
+    """Write a workspace file through a temporary file, never following links.
+
+    ``write`` gets a binary file object. The previous file is replaced only after
+    ``write`` succeeds, and errors are propagated. A replaced regular file keeps
+    its permission bits; a new file gets the usual creation mode.
+    """
+    relative_dir, name = os.path.split(relative_path)
+    if name in ("", os.curdir, os.pardir):
+        raise ValueError("Invalid workspace path {!r}.".format(relative_path))
+    if relative_dir:
+        workspace_utils.makedirs(workspace, relative_dir)
+    dir_fd = workspace_utils.open_fd(workspace, relative_dir)
+    try:
+        temporary_name = ".reana-{}".format(os.urandom(8).hex())
+        try:
+            previous = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            previous = None
+        # The replacement is written privately, and gets the permission bits of
+        # the replaced file only once complete, without set-ID or sticky bits.
+        replaced_mode = None
+        if previous is not None and stat.S_ISREG(previous.st_mode):
+            replaced_mode = stat.S_IMODE(previous.st_mode) & 0o777
+        fd = os.open(
+            temporary_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600 if replaced_mode is not None else 0o666,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(fd, "wb") as temporary_file:
+                write(temporary_file)
+                if replaced_mode is not None:
+                    os.fchmod(temporary_file.fileno(), replaced_mode)
+            os.replace(temporary_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)

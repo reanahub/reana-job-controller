@@ -11,10 +11,23 @@ import hashlib
 import logging
 import os
 import shlex
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 
 from reana_job_controller.job_manager import JobManager
-from reana_job_controller.utils import SSHClient, initialize_krb5_token
+from reana_commons import workspace as workspace_utils
+
+from reana_job_controller.utils import (
+    SSHClient,
+    initialize_krb5_token,
+    is_refused_symlink,
+    open_regular_file,
+    read_workspace_text,
+    replace_workspace_file,
+    replace_workspace_symlink,
+    symlink_target_in_workspace,
+    update_workflow_logs,
+    walk_workspace,
+)
 from reana_job_controller.config import (
     SLURM_HEADNODE_GSS_HOSTNAME,
     SLURM_HEADNODE_HOST_KEYS,
@@ -113,18 +126,95 @@ class SlurmJobManagerCERN(JobManager):
             "mkdir -p {}".format(SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH)
         )
         sftp = self.slurm_connection.ssh_client.open_sftp()
+        try:
+            self._upload_workspace(sftp)
+        finally:
+            sftp.close()
+
+    @staticmethod
+    def _make_remote_directory(sftp, remote_path):
+        """Create a remote directory, accepting only an existing directory."""
+        try:
+            sftp.mkdir(remote_path)
+        except Exception:
+            remote_stat = sftp.lstat(remote_path)
+            if S_ISDIR(remote_stat.st_mode):
+                return
+            if not S_ISLNK(remote_stat.st_mode):
+                raise
+            # A link from an earlier upload, where there is a directory now.
+            sftp.remove(remote_path)
+            sftp.mkdir(remote_path)
+
+    @staticmethod
+    def _make_remote_symlink(sftp, link_target, remote_path):
+        """Create a remote symbolic link, replacing an outdated link or file."""
+        try:
+            sftp.symlink(link_target, remote_path)
+        except Exception:
+            remote_stat = sftp.lstat(remote_path)
+            if S_ISLNK(remote_stat.st_mode):
+                if sftp.readlink(remote_path) == link_target:
+                    return
+            elif not S_ISREG(remote_stat.st_mode):
+                raise
+            sftp.remove(remote_path)
+            sftp.symlink(link_target, remote_path)
+
+    def _upload_workspace(self, sftp):
+        """Upload the workspace to the Slurm head node."""
         os.chdir(self.workflow_workspace)
-        for dirpath, dirnames, filenames in os.walk(self.workflow_workspace):
-            try:
-                sftp.mkdir(os.path.join(self.slurm_home_path, dirpath[1:]))
-            except Exception:
-                pass
-            for file in filenames:
-                sftp.put(
-                    os.path.join(dirpath, file),
-                    os.path.join(self.slurm_home_path, dirpath[1:], file),
+        workspace = self.workflow_workspace
+        remote_root = SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH
+        skipped_links = []
+
+        def upload(dir_fd, relative_path, entry, is_dir):
+            """Upload one workspace entry without following symbolic links."""
+            remote_path = os.path.join(remote_root, relative_path)
+            if is_dir:
+                self._make_remote_directory(sftp, remote_path)
+                return
+            if entry.is_symlink():
+                # Recreate links within the workspace as relative links, and
+                # skip links leaving it.
+                relative_dir = os.path.dirname(relative_path)
+                target = symlink_target_in_workspace(
+                    workspace, relative_dir, os.readlink(entry.name, dir_fd=dir_fd)
                 )
-        sftp.close()
+                if target is None:
+                    skipped_links.append(relative_path)
+                    return
+                link_target = os.path.relpath(target, relative_dir or os.curdir)
+                self._make_remote_symlink(sftp, link_target, remote_path)
+                return
+            if not entry.is_file(follow_symlinks=False):
+                return
+            # Skip only files replaced meanwhile by links or by special files;
+            # transfer errors are propagated.
+            try:
+                fd = os.open(
+                    entry.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+                local_file = open_regular_file(fd, "rb")
+            except (OSError, ValueError) as error:
+                if isinstance(error, OSError) and not is_refused_symlink(error):
+                    raise
+                logging.warning("Not uploading %s: %s", relative_path, error)
+                return
+            with local_file:
+                sftp.putfo(local_file, remote_path)
+
+        self._make_remote_directory(sftp, remote_root)
+        walk_workspace(workspace, upload)
+        if skipped_links:
+            message = (
+                "The Slurm backend does not upload symbolic links that point "
+                "outside of the workspace: {}".format(", ".join(sorted(skipped_links)))
+            )
+            logging.warning(message)
+            update_workflow_logs(self.workflow_uuid, message + "\n")
 
     @JobManager.execution_hook
     def execute(self):
@@ -274,24 +364,69 @@ class SlurmJobManagerCERN(JobManager):
         os.chdir(SlurmJobManagerCERN.REANA_WORKSPACE_PATH)
         slurm_connection = SSHClient()
         sftp = slurm_connection.ssh_client.open_sftp()
-        SlurmJobManagerCERN._download_dir(
-            sftp,
-            SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
-            SlurmJobManagerCERN.REANA_WORKSPACE_PATH,
-        )
-        sftp.close()
+        try:
+            SlurmJobManagerCERN._download_dir(
+                sftp,
+                SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
+                SlurmJobManagerCERN.REANA_WORKSPACE_PATH,
+            )
+        finally:
+            sftp.close()
 
-    def _download_dir(sftp, remote_dir, local_dir):
-        """Download remote directory content."""
+    def _download_dir(sftp, remote_dir, local_dir, relative_dir=""):
+        """Download remote directory content into the workspace ``local_dir``.
+
+        Files are written without following symbolic links in the workspace,
+        and replace the previous ones only once completely downloaded.
+        """
         os.path.exists(local_dir) or os.makedirs(local_dir)
         dir_items = sftp.listdir_attr(remote_dir)
         for item in dir_items:
+            if item.filename in (os.curdir, os.pardir) or os.sep in item.filename:
+                continue
             remote_path = os.path.join(remote_dir, item.filename)
-            local_path = os.path.join(local_dir, item.filename)
-            if S_ISDIR(item.st_mode):
-                SlurmJobManagerCERN._download_dir(sftp, remote_path, local_path)
+            relative_path = os.path.join(relative_dir, item.filename)
+            if S_ISLNK(item.st_mode):
+                SlurmJobManagerCERN._download_link(
+                    sftp, remote_path, local_dir, relative_path
+                )
+            elif S_ISDIR(item.st_mode):
+                workspace_utils.makedirs(local_dir, relative_path)
+                SlurmJobManagerCERN._download_dir(
+                    sftp, remote_path, local_dir, relative_path
+                )
             else:
-                sftp.get(remote_path, local_path)
+                replace_workspace_file(
+                    local_dir,
+                    relative_path,
+                    lambda local_file, remote_path=remote_path: sftp.getfo(
+                        remote_path, local_file
+                    ),
+                )
+
+    def _download_link(sftp, remote_path, local_dir, relative_path):
+        """Keep or recreate a symbolic link of the remote workspace locally.
+
+        Only relative links within the workspace are recreated, as uploaded;
+        other links are skipped. Links are never downloaded as their content.
+        """
+        target = sftp.readlink(remote_path)
+        relative_dir = os.path.dirname(relative_path)
+        if (
+            os.path.isabs(target)
+            or symlink_target_in_workspace(local_dir, relative_dir, target) is None
+        ):
+            logging.warning(
+                "Not downloading %s, a link outside the workspace.", relative_path
+            )
+            return
+        try:
+            replace_workspace_symlink(local_dir, relative_path, target)
+        except IsADirectoryError:
+            logging.warning(
+                "Not downloading %s, a link where the workspace has a directory.",
+                relative_path,
+            )
 
     @classmethod
     def get_logs(cls, backend_job_id, **kwargs):
@@ -306,18 +441,14 @@ class SlurmJobManagerCERN(JobManager):
             raise ValueError("Missing 'workspace' parameter")
         workspace = kwargs["workspace"]
 
-        stderr_file = os.path.join(
-            workspace, "reana_job." + str(backend_job_id) + ".err"
-        )
-        stdout_file = os.path.join(
-            workspace, "reana_job." + str(backend_job_id) + ".out"
-        )
-        log_files = [stderr_file, stdout_file]
+        log_files = [
+            "reana_job." + str(backend_job_id) + ".err",
+            "reana_job." + str(backend_job_id) + ".out",
+        ]
         job_log = ""
         try:
             for file in log_files:
-                with open(file, "r") as log_file:
-                    job_log += log_file.read()
+                job_log += read_workspace_text(workspace, file)
             return job_log
         except Exception as e:
             msg = "Job logs of {} were not found. {}".format(backend_job_id, e)

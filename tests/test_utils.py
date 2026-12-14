@@ -8,11 +8,14 @@
 
 import base64
 import logging
+import os
 from unittest import mock
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from reana_commons.errors import REANAWorkspaceError
 
 import reana_job_controller.utils as utils
 from reana_job_controller.config import SLURM_PARTITION
@@ -390,3 +393,93 @@ def test_initialize_krb5_token_rejects_unsafe_values(
 
     check_output.assert_not_called()
     utils.Workflow.update_workflow_status.assert_called_once()
+
+
+def test_read_workspace_text_refuses_links(workspace_with_links):
+    """Read workspace files without following links at any level."""
+    workspace, _ = workspace_with_links
+    assert utils.read_workspace_text(workspace, "data.txt") == "data\n"
+    for path in (
+        "outside-link",
+        "outside-dir/secret",
+        "inside-link",
+        "fifo",
+        "../outside/secret",
+    ):
+        with pytest.raises(REANAWorkspaceError):
+            utils.read_workspace_text(workspace, path)
+
+
+def test_symlink_target_in_workspace():
+    """Resolve link targets lexically, refusing those leaving the workspace."""
+    workspace = "/var/reana/users/u/workflows/w"
+    assert utils.symlink_target_in_workspace(workspace, "code", "a.py") == "code/a.py"
+    assert utils.symlink_target_in_workspace(workspace, "", workspace + "/x") == "x"
+    for relative_dir, target in (
+        ("", "../other"),
+        ("code", "../../other"),
+        ("", "/etc/passwd"),
+        ("", workspace + "-other/x"),
+    ):
+        assert (
+            utils.symlink_target_in_workspace(workspace, relative_dir, target) is None
+        )
+
+
+def test_walk_workspace_does_not_follow_links(workspace_with_links):
+    """Visit links as entries, without descending into linked directories."""
+    workspace, _ = workspace_with_links
+    visited = {}
+    utils.walk_workspace(
+        workspace,
+        lambda dir_fd, path, entry, is_dir: visited.update(
+            {path: (is_dir, entry.is_symlink())}
+        ),
+    )
+    assert visited["code"] == (True, False)
+    assert visited["outside-dir"] == (False, True)
+    assert visited["code/up-link"] == (False, True)
+    assert not any(path.startswith("outside-dir/") for path in visited)
+
+
+def test_replace_workspace_file_does_not_write_through_links(tmp_path):
+    """Replace a link in the workspace instead of writing through it."""
+    workspace = tmp_path / "workspace"
+    (workspace / "results").mkdir(parents=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("unchanged\n")
+    (workspace / "results" / "plot.png").symlink_to(victim)
+
+    utils.replace_workspace_file(
+        str(workspace), "results/plot.png", lambda f: f.write(b"new")
+    )
+
+    assert victim.read_text() == "unchanged\n"
+    assert not (workspace / "results" / "plot.png").is_symlink()
+    assert (workspace / "results" / "plot.png").read_bytes() == b"new"
+    (workspace / "outside-dir").symlink_to(tmp_path)
+    with pytest.raises(REANAWorkspaceError):
+        utils.replace_workspace_file(
+            str(workspace), "outside-dir/x.txt", lambda f: f.write(b"new")
+        )
+    assert not (tmp_path / "x.txt").exists()
+
+
+def test_replace_workspace_symlink(tmp_path):
+    """Keep identical links, replace other entries, refuse directories."""
+    workspace = tmp_path / "workspace"
+    (workspace / "data").mkdir(parents=True)
+    (workspace / "link").symlink_to("data")
+    (workspace / "file.txt").write_text("file\n")
+
+    utils.replace_workspace_symlink(str(workspace), "link", "data")
+    utils.replace_workspace_symlink(str(workspace), "file.txt", "data")
+    utils.replace_workspace_symlink(str(workspace), "new/link", "../data")
+
+    assert os.readlink(workspace / "link") == "data"
+    assert os.readlink(workspace / "file.txt") == "data"
+    assert os.readlink(workspace / "new" / "link") == "../data"
+    with pytest.raises(IsADirectoryError):
+        utils.replace_workspace_symlink(str(workspace), "data", "link")
+    assert (workspace / "data").is_dir()
+    assert not [name for name in os.listdir(workspace) if name.startswith(".reana-")]

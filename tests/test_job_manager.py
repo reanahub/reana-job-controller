@@ -10,6 +10,7 @@
 
 import base64
 import json
+import os
 import uuid
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from reana_commons.config import (
 )
 from reana_db.models import Job, JobStatus
 from reana_commons.errors import (
+    REANAWorkspaceError,
     REANAKubernetesCPULimitExceeded,
     REANAKubernetesWrongCPUFormat,
     REANAKubernetesMemoryLimitExceeded,
@@ -1039,3 +1041,306 @@ def test_kubernetes_get_job_logs_evicted(
     assert "Evicted: The job was evicted by Kubernetes." in logs
     assert eviction_message.strip() in logs
     assert ("local scratch space (/tmp or /.cache)" in logs) is expects_scratch_hint
+
+
+def _slurm_manager_for(workspace, monkeypatch):
+    """Return a Slurm job manager for a workspace, with a mocked connection."""
+    manager = object.__new__(SlurmJobManagerCERN)
+    manager.workflow_workspace = workspace
+    manager.workflow_uuid = "workflow-uuid"
+    manager.slurm_connection = mock.MagicMock()
+    manager.slurm_connection.exec_command.return_value = "/home/johndoe\n"
+    manager.workflow_logs = mock.Mock()
+    monkeypatch.setattr(
+        "reana_job_controller.slurmcern_job_manager.update_workflow_logs",
+        manager.workflow_logs,
+    )
+    monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_HOME_PATH", "")
+    # Uploading changes into the workspace; restore the directory afterwards.
+    monkeypatch.chdir(workspace)
+    return manager
+
+
+def test_slurm_upload_does_not_follow_links(workspace_with_links, monkeypatch):
+    """Upload workspace files and inner links, never files outside of it."""
+    workspace, _ = workspace_with_links
+    manager = _slurm_manager_for(workspace, monkeypatch)
+    sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
+    uploaded = {}
+    sftp.putfo.side_effect = lambda f, remote: uploaded.update({remote: f.read()})
+    monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_HOME_PATH", "")
+
+    manager._transfer_inputs()
+
+    remote_root = "/home/johndoe" + workspace
+    assert uploaded == {
+        remote_root + "/data.txt": b"data\n",
+        remote_root + "/code/analysis.py": b"print('analysis')\n",
+    }
+    links = {call.args[1]: call.args[0] for call in sftp.symlink.call_args_list}
+    assert links == {
+        remote_root + "/inside-link": "code/analysis.py",
+        remote_root + "/absolute-inside-link": "data.txt",
+    }
+    manager.workflow_logs.assert_called_once()
+    workflow_uuid, message = manager.workflow_logs.call_args.args
+    assert workflow_uuid == "workflow-uuid"
+    for skipped_link in ("code/up-link", "outside-dir", "outside-link"):
+        assert skipped_link in message
+
+
+def test_slurm_upload_failure_is_reported(workspace_with_links, monkeypatch):
+    """Stop the submission when an input upload fails."""
+    workspace, _ = workspace_with_links
+    manager = _slurm_manager_for(workspace, monkeypatch)
+    sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
+    sftp.putfo.side_effect = IOError("connection lost")
+    monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_HOME_PATH", "")
+
+    with pytest.raises(IOError, match="connection lost"):
+        manager._transfer_inputs()
+    sftp.close.assert_called_once_with()
+
+
+def test_slurm_download_does_not_write_through_links(tmp_path):
+    """Replace links in the workspace by downloaded files, not their targets."""
+    from stat import S_IFDIR, S_IFREG
+
+    workspace = tmp_path / "workspace"
+    (workspace / "results").mkdir(parents=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("unchanged\n")
+    (workspace / "results" / "plot.png").symlink_to(victim)
+
+    def listdir_attr(remote_dir):
+        if remote_dir.endswith("/results"):
+            return [mock.Mock(filename="plot.png", st_mode=S_IFREG)]
+        return [
+            mock.Mock(filename="results", st_mode=S_IFDIR),
+            mock.Mock(filename="new.txt", st_mode=S_IFREG),
+        ]
+
+    sftp = mock.Mock()
+    sftp.listdir_attr.side_effect = listdir_attr
+    sftp.getfo.side_effect = lambda remote, f: f.write(b"downloaded")
+
+    SlurmJobManagerCERN._download_dir(sftp, "/remote", str(workspace))
+
+    assert victim.read_text() == "unchanged\n"
+    assert not (workspace / "results" / "plot.png").is_symlink()
+    assert (workspace / "results" / "plot.png").read_text() == "downloaded"
+    assert (workspace / "new.txt").read_text() == "downloaded"
+
+
+def test_slurm_download_does_not_create_directories_through_links(tmp_path):
+    """Refuse to download into a directory that is a link in the workspace."""
+    from stat import S_IFDIR, S_IFREG
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (workspace / "results").symlink_to(outside)
+
+    def listdir_attr(remote_dir):
+        if remote_dir.endswith("/results"):
+            return [mock.Mock(filename="plot.png", st_mode=S_IFREG)]
+        return [mock.Mock(filename="results", st_mode=S_IFDIR)]
+
+    sftp = mock.Mock()
+    sftp.listdir_attr.side_effect = listdir_attr
+    sftp.getfo.side_effect = lambda remote, f: f.write(b"downloaded")
+
+    with pytest.raises(REANAWorkspaceError):
+        SlurmJobManagerCERN._download_dir(sftp, "/remote", str(workspace))
+
+    assert os.listdir(str(outside)) == []
+
+
+def test_slurm_download_failure_keeps_previous_result(tmp_path):
+    """Keep the previous result and report a failed download."""
+    from stat import S_IFDIR, S_IFREG
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "result.txt").write_text("previous result\n")
+
+    def listdir_attr(remote_dir):
+        if remote_dir.endswith("/empty"):
+            return []
+        return [
+            mock.Mock(filename="empty", st_mode=S_IFDIR),
+            mock.Mock(filename="result.txt", st_mode=S_IFREG),
+        ]
+
+    def interrupted(remote, f):
+        f.write(b"partial")
+        raise IOError("connection lost")
+
+    sftp = mock.Mock()
+    sftp.listdir_attr.side_effect = listdir_attr
+    sftp.getfo.side_effect = interrupted
+
+    with pytest.raises(IOError, match="connection lost"):
+        SlurmJobManagerCERN._download_dir(sftp, "/remote", str(workspace))
+
+    assert (workspace / "result.txt").read_text() == "previous result\n"
+    assert (workspace / "empty").is_dir()
+    assert sorted(os.listdir(str(workspace))) == ["empty", "result.txt"]
+
+
+@pytest.mark.parametrize(
+    "mode, expected_mode", [(0o600, 0o600), (0o755, 0o755), (0o6755, 0o755)]
+)
+def test_slurm_download_keeps_file_permissions(tmp_path, mode, expected_mode):
+    """Keep the ordinary permission bits of a replaced file."""
+    from stat import S_IFREG, S_IMODE
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    result = workspace / "result.sh"
+    result.write_text("previous\n")
+    result.chmod(mode)
+    sftp = mock.Mock()
+    sftp.listdir_attr.return_value = [mock.Mock(filename="result.sh", st_mode=S_IFREG)]
+    sftp.getfo.side_effect = lambda remote, f: f.write(b"new\n")
+
+    SlurmJobManagerCERN._download_dir(sftp, "/remote", str(workspace))
+
+    assert result.read_text() == "new\n"
+    assert S_IMODE(result.stat().st_mode) == expected_mode
+
+
+def test_slurm_logs_do_not_follow_links(workspace_with_links):
+    """Read Slurm job logs without following links."""
+    workspace, outside = workspace_with_links
+    names = ["reana_job.42.err", "reana_job.42.out"]
+    for name in names:
+        os.symlink(os.path.join(outside, "secret"), os.path.join(workspace, name))
+    assert "OUTSIDE-WORKSPACE" not in SlurmJobManagerCERN.get_logs(
+        "42", workspace=workspace
+    )
+    for name in names:
+        os.remove(os.path.join(workspace, name))
+        with open(os.path.join(workspace, name), "w") as f:
+            f.write(name + "\n")
+    assert SlurmJobManagerCERN.get_logs("42", workspace=workspace) == "".join(
+        name + "\n" for name in names
+    )
+
+
+def test_slurm_links_survive_upload_and_download(tmp_path):
+    """Keep workspace links as links when downloading the job outputs."""
+    from stat import S_IFDIR, S_IFLNK, S_IFREG
+
+    workspace = tmp_path / "workspace"
+    (workspace / "code").mkdir(parents=True)
+    (workspace / "code" / "analysis.py").write_text("print('analysis')\n")
+    (workspace / "file-link").symlink_to("code/analysis.py")
+    (workspace / "directory-link").symlink_to("code")
+    remote_links = {
+        "/remote/file-link": "code/analysis.py",
+        "/remote/directory-link": "code",
+        "/remote/new-link": "code/analysis.py",
+        "/remote/escaping-link": "../../outside",
+        "/remote/absolute-link": "/home/johndoe/file",
+    }
+
+    def listdir_attr(remote_dir):
+        if remote_dir == "/remote/code":
+            return [mock.Mock(filename="analysis.py", st_mode=S_IFREG)]
+        return [mock.Mock(filename="code", st_mode=S_IFDIR)] + [
+            mock.Mock(filename=os.path.basename(path), st_mode=S_IFLNK)
+            for path in remote_links
+        ]
+
+    sftp = mock.Mock()
+    sftp.listdir_attr.side_effect = listdir_attr
+    sftp.readlink.side_effect = remote_links.get
+    sftp.getfo.side_effect = lambda remote, f: f.write(b"print('analysis')\n")
+
+    SlurmJobManagerCERN._download_dir(sftp, "/remote", str(workspace))
+
+    assert [call.args[0] for call in sftp.getfo.call_args_list] == [
+        "/remote/code/analysis.py"
+    ]
+    assert os.readlink(workspace / "file-link") == "code/analysis.py"
+    assert os.readlink(workspace / "directory-link") == "code"
+    assert os.readlink(workspace / "new-link") == "code/analysis.py"
+    assert not os.path.lexists(workspace / "escaping-link")
+    assert not os.path.lexists(workspace / "absolute-link")
+
+
+def test_slurm_upload_reports_directory_errors(workspace_with_links, monkeypatch):
+    """Stop the submission when a workspace directory cannot be read."""
+    workspace, _ = workspace_with_links
+    manager = _slurm_manager_for(workspace, monkeypatch)
+    original_open = os.open
+
+    def unreadable_code_directory(path, flags, *args, **kwargs):
+        if path == "code" and kwargs.get("dir_fd") is not None:
+            raise PermissionError(13, "Permission denied")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", unreadable_code_directory)
+
+    with pytest.raises(PermissionError):
+        manager._transfer_inputs()
+
+
+@pytest.mark.parametrize("remote_mode, accepted", [(0o040755, True), (0o100644, False)])
+def test_slurm_upload_accepts_only_existing_remote_directories(
+    tmp_path, monkeypatch, remote_mode, accepted
+):
+    """Accept a failed remote directory creation only for a directory."""
+    workspace = tmp_path / "workspace"
+    (workspace / "code").mkdir(parents=True)
+    manager = _slurm_manager_for(str(workspace), monkeypatch)
+    sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
+    sftp.mkdir.side_effect = IOError("exists")
+    sftp.lstat.return_value = mock.Mock(st_mode=remote_mode)
+
+    if accepted:
+        manager._transfer_inputs()
+    else:
+        with pytest.raises(IOError, match="exists"):
+            manager._transfer_inputs()
+    sftp.close.assert_called_once_with()
+
+
+def test_slurm_upload_replaces_changed_remote_links(tmp_path, monkeypatch):
+    """Replace a remote link whose target changed since an earlier upload."""
+    from stat import S_IFLNK
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "data.txt").write_text("data\n")
+    (workspace / "link").symlink_to("data.txt")
+    manager = _slurm_manager_for(str(workspace), monkeypatch)
+    sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
+    sftp.symlink.side_effect = [IOError("exists"), None]
+    sftp.lstat.return_value = mock.Mock(st_mode=S_IFLNK)
+    sftp.readlink.return_value = "old-target"
+
+    manager._transfer_inputs()
+
+    remote_link = "/home/johndoe" + str(workspace) + "/link"
+    sftp.remove.assert_called_once_with(remote_link)
+    assert sftp.symlink.call_args.args == ("data.txt", remote_link)
+
+
+def test_slurm_download_closes_connection_on_failure(monkeypatch, tmp_path):
+    """Close the SFTP session when downloading the outputs fails."""
+    connection = mock.MagicMock()
+    sftp = connection.ssh_client.open_sftp.return_value
+    sftp.listdir_attr.side_effect = IOError("connection lost")
+    monkeypatch.setattr(
+        "reana_job_controller.slurmcern_job_manager.SSHClient", lambda: connection
+    )
+    monkeypatch.setattr(SlurmJobManagerCERN, "REANA_WORKSPACE_PATH", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_WORKSAPCE_PATH", "/remote")
+
+    with pytest.raises(IOError, match="connection lost"):
+        SlurmJobManagerCERN.get_outputs()
+    sftp.close.assert_called_once_with()
