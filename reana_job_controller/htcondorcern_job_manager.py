@@ -451,10 +451,13 @@ class HTCondorJobManagerCERN(JobManager):
             )
             regular_directories = []
             for directory in directories:
-                if self._is_file_transfer_directory(directory):
-                    continue
                 path = os.path.join(root, directory)
                 relative_path = os.path.relpath(path, self.workflow_workspace)
+                # Only top-level staging directories stay out of the transfer.
+                if os.sep not in relative_path and self._is_file_transfer_directory(
+                    directory
+                ):
+                    continue
                 if os.path.islink(path):
                     symlinks.add(relative_path)
                 else:
@@ -474,6 +477,29 @@ class HTCondorJobManagerCERN(JobManager):
                     continue
         return file_signatures, symlinks
 
+    def _find_untransferable_symlinks(self, symlinks):
+        """Return the workspace symbolic links that HTCondor must not transfer.
+
+        HTCondor transfers the files that symbolic links point to. Links must
+        therefore point into the workspace, and neither to the workspace itself
+        nor into the directories that the transfer leaves out.
+        """
+        workspace = os.path.realpath(self.workflow_workspace)
+        untransferable_symlinks = []
+        for relative_path in symlinks:
+            target = os.path.relpath(
+                os.path.realpath(os.path.join(self.workflow_workspace, relative_path)),
+                workspace,
+            )
+            top_level_target = target.split(os.sep, 1)[0]
+            if (
+                top_level_target in (os.curdir, os.pardir)
+                or self._is_file_transfer_directory(top_level_target)
+                or self._is_internal_workflow_path(target)
+            ):
+                untransferable_symlinks.append(relative_path)
+        return sorted(untransferable_symlinks)
+
     def _prepare_file_transfer(self):
         """Prepare job inputs and a local destination for the returned sandbox."""
         os.makedirs(self.file_transfer_workspace)
@@ -481,6 +507,15 @@ class HTCondorJobManagerCERN(JobManager):
         input_files = self._get_input_files().split(",")
         input_files = [filename for filename in input_files if filename]
         self.input_file_signatures, self.input_symlinks = self._snapshot_workspace()
+        untransferable_symlinks = self._find_untransferable_symlinks(
+            self.input_symlinks
+        )
+        if untransferable_symlinks:
+            raise ComputingBackendSubmissionValueError(
+                "The HTCondor backend cannot transfer symbolic links that point "
+                "outside of the workspace, to the workspace itself, or to internal "
+                "REANA files: {}".format(", ".join(untransferable_symlinks[:10]))
+            )
         transfer_input_files = [
             os.path.join(self.workflow_workspace, filename) for filename in input_files
         ]

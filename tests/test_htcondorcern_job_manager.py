@@ -28,6 +28,9 @@ import htcondor as legacy_htcondor  # noqa: E402
 
 from reana_job_controller import htcondorcern_job_manager  # noqa: E402
 from reana_job_controller import job_monitor  # noqa: E402
+from reana_job_controller.errors import (  # noqa: E402
+    ComputingBackendSubmissionValueError,
+)
 
 
 @pytest.fixture
@@ -966,6 +969,123 @@ def test_prepare_file_transfer_records_symlinks_without_following_them(
     assert "dangling-link" in workspace_manager.input_symlinks
     assert "dangling-link" not in workspace_manager.input_file_signatures
     hash_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "link_path, link_target",
+    [
+        ("copied-input", "{outside}/service-account-token"),
+        ("data/up-link", "../../outside/service-account-token"),
+        ("dangling-outside", "{outside}/missing"),
+        ("root-link", "."),
+        ("staging-link", "reana_job.another-job.filetransfer/result.txt"),
+        ("data/reana_job.nested.filetransfer", "{outside}"),
+        (
+            "data/reana_job.nested.filetransfer/token",
+            "{outside}/service-account-token",
+        ),
+    ],
+)
+def test_prepare_file_transfer_refuses_untransferable_symlinks(
+    workspace_manager, tmp_path, link_path, link_target
+):
+    """Refuse links that would make HTCondor send files from elsewhere."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "service-account-token").write_text("secret")
+    workspace = workspace_manager.workflow_workspace
+    os.makedirs(os.path.join(workspace, "data"))
+    os.makedirs(os.path.join(workspace, "reana_job.another-job.filetransfer"))
+    os.makedirs(os.path.dirname(os.path.join(workspace, link_path)), exist_ok=True)
+    os.symlink(link_target.format(outside=outside), os.path.join(workspace, link_path))
+
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        with pytest.raises(
+            ComputingBackendSubmissionValueError,
+            match="cannot transfer symbolic links",
+        ) as error:
+            workspace_manager._prepare_file_transfer()
+
+    assert link_path in str(error.value)
+
+
+def test_prepare_file_transfer_refuses_link_chains_leaving_workspace(
+    workspace_manager, tmp_path
+):
+    """Refuse every link of a chain whose last link leaves the workspace."""
+    workspace = workspace_manager.workflow_workspace
+    os.makedirs(os.path.join(workspace, "data"))
+    os.symlink("second-hop", os.path.join(workspace, "first-hop"))
+    os.symlink("data/third-hop", os.path.join(workspace, "second-hop"))
+    os.symlink(str(tmp_path / "outside"), os.path.join(workspace, "data/third-hop"))
+
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        with pytest.raises(ComputingBackendSubmissionValueError) as error:
+            workspace_manager._prepare_file_transfer()
+
+    assert str(error.value).endswith("data/third-hop, first-hop, second-hop")
+
+
+@pytest.mark.parametrize(
+    "workflow_type, state_directory",
+    [("snakemake", ".snakemake"), ("yadage", "_yadage")],
+)
+def test_prepare_file_transfer_refuses_links_to_engine_state(
+    workspace_manager, workflow_type, state_directory
+):
+    """Refuse links to the state directory that the transfer leaves out."""
+    workspace_manager.workflow = mock.Mock(type_=workflow_type)
+    workspace = workspace_manager.workflow_workspace
+    os.makedirs(os.path.join(workspace, state_directory))
+    os.symlink(
+        os.path.join(state_directory, "log"), os.path.join(workspace, "state-link")
+    )
+
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        with pytest.raises(ComputingBackendSubmissionValueError, match="state-link"):
+            workspace_manager._prepare_file_transfer()
+
+
+def test_prepare_file_transfer_accepts_symlinks_inside_workspace(workspace_manager):
+    """Keep transferring links that point to other workspace files."""
+    workspace = workspace_manager.workflow_workspace
+    os.makedirs(os.path.join(workspace, "data"))
+    with open(os.path.join(workspace, "data", "target.txt"), "w") as target_file:
+        target_file.write("input")
+    os.symlink("data/target.txt", os.path.join(workspace, "relative-link"))
+    os.symlink(
+        os.path.join(workspace, "data", "target.txt"),
+        os.path.join(workspace, "absolute-link"),
+    )
+    os.symlink("data", os.path.join(workspace, "directory-link"))
+    os.symlink("relative-link", os.path.join(workspace, "chain-link"))
+    os.symlink("target.txt", os.path.join(workspace, "data", "nested-link"))
+
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        input_files = workspace_manager._prepare_file_transfer().split(",")
+
+    for name in ("relative-link", "absolute-link", "directory-link", "chain-link"):
+        assert os.path.join(workspace, name) in input_files
+
+
+def test_execute_removes_staging_directory_after_refusing_links(
+    workspace_manager, tmp_path
+):
+    """Remove the staging directory of a job whose input links are refused."""
+    os.symlink(
+        str(tmp_path / "outside"),
+        os.path.join(workspace_manager.workflow_workspace, "outside-link"),
+    )
+
+    with mock.patch.object(workspace_manager, "before_execution"), mock.patch.object(
+        workspace_manager, "_copy_wrapper_file"
+    ), mock.patch.object(htcondorcern_job_manager.os, "chdir"):
+        with pytest.raises(
+            ComputingBackendSubmissionValueError, match="to the workspace itself"
+        ):
+            workspace_manager.execute()
+
+    assert not os.path.exists(workspace_manager.file_transfer_workspace)
 
 
 def test_get_input_files_excludes_file_transfer_directories(workspace_manager):
