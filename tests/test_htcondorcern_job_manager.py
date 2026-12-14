@@ -1986,3 +1986,117 @@ def test_query_condor_jobs_uses_v2_query():
             "HoldReasonCode",
         ],
     )
+
+
+def test_htcondor_logs_do_not_follow_links(workspace_with_links):
+    """Read HTCondor job logs without following links."""
+    workspace, outside = workspace_with_links
+    names = ["reana_job.42.0.err", "reana_job.42.0.out"]
+    manager_cls = htcondorcern_job_manager.HTCondorJobManagerCERN
+    for name in names:
+        os.symlink(os.path.join(outside, "secret"), os.path.join(workspace, name))
+    assert "OUTSIDE-WORKSPACE" not in manager_cls.get_logs("42", workspace=workspace)
+    for name in names:
+        os.remove(os.path.join(workspace, name))
+        with open(os.path.join(workspace, name), "w") as f:
+            f.write(name + "\n")
+    assert manager_cls.get_logs("42", workspace=workspace) == "".join(
+        name + "\n" for name in names
+    )
+
+
+def test_copy_wrapper_file_does_not_write_through_links(workspace_manager, tmp_path):
+    """Refuse to write the job wrapper through a link in its directory."""
+    docker_wrapper = tmp_path / "job_wrapper.sh"
+    docker_wrapper.write_text("#!/bin/bash\n")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("unchanged\n")
+    os.makedirs(workspace_manager.file_transfer_workspace)
+    os.symlink(str(victim), workspace_manager.wrapper_path)
+
+    with mock.patch.object(
+        workspace_manager, "DOCKER_WRAPPER_PATH", str(docker_wrapper)
+    ):
+        with pytest.raises(OSError):
+            workspace_manager._copy_wrapper_file()
+
+    assert victim.read_text() == "unchanged\n"
+
+
+def test_copy_wrapper_file_refuses_linked_staging_directory(
+    workspace_manager, tmp_path
+):
+    """Refuse to write the job wrapper when its directory is a link."""
+    docker_wrapper = tmp_path / "job_wrapper.sh"
+    docker_wrapper.write_text("#!/bin/bash\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.symlink(str(elsewhere), workspace_manager.file_transfer_workspace)
+
+    with mock.patch.object(
+        workspace_manager, "DOCKER_WRAPPER_PATH", str(docker_wrapper)
+    ):
+        with pytest.raises(OSError):
+            workspace_manager._copy_wrapper_file()
+
+    assert os.listdir(str(elsewhere)) == []
+
+
+@pytest.mark.parametrize("target_inside", [True, False])
+def test_verify_unchanged_input_symlink_stays_in_workspace(
+    workspace_manager, tmp_path, target_inside
+):
+    """Compare returned link copies only with targets inside the workspace."""
+    workspace = workspace_manager.workflow_workspace
+    outside = tmp_path / "outside.txt"
+    outside.write_text("content\n")
+    with open(os.path.join(workspace, "inside.txt"), "w") as inside_file:
+        inside_file.write("content\n")
+    os.symlink(
+        "inside.txt" if target_inside else str(outside),
+        os.path.join(workspace, "input-link"),
+    )
+    returned = tmp_path / "returned.txt"
+    returned.write_text("content\n")
+
+    if target_inside:
+        workspace_manager._verify_unchanged_input_symlink("input-link", str(returned))
+    else:
+        with pytest.raises(RuntimeError, match="concurrently modified"):
+            workspace_manager._verify_unchanged_input_symlink(
+                "input-link", str(returned)
+            )
+
+
+def test_files_equal_does_not_follow_links(tmp_path):
+    """Compare and hash files without following links."""
+    manager_cls = htcondorcern_job_manager.HTCondorJobManagerCERN
+    (tmp_path / "file.txt").write_text("content\n")
+    (tmp_path / "link").symlink_to(tmp_path / "file.txt")
+
+    assert manager_cls._files_equal(
+        str(tmp_path / "file.txt"), str(tmp_path / "file.txt")
+    )
+    assert not manager_cls._files_equal(
+        str(tmp_path / "file.txt"), str(tmp_path / "link")
+    )
+    with pytest.raises(OSError):
+        manager_cls._hash_file(str(tmp_path / "link"))
+    # A link whose target string is as long as the compared file.
+    (tmp_path / "one-byte").write_text("a")
+    (tmp_path / "short-link").symlink_to("a")
+    assert not manager_cls._files_equal(
+        str(tmp_path / "one-byte"), str(tmp_path / "short-link")
+    )
+
+
+def test_kerberos_cache_magic_ignores_links(tmp_path):
+    """Read the Kerberos cache marker only from regular files."""
+    manager_cls = htcondorcern_job_manager.HTCondorJobManagerCERN
+    (tmp_path / "user.cc").write_bytes(b"\x05\x04rest")
+    (tmp_path / "link.cc").symlink_to(tmp_path / "user.cc")
+    os.mkfifo(str(tmp_path / "fifo.cc"))
+
+    assert manager_cls._has_kerberos_file_cache_magic(str(tmp_path / "user.cc"))
+    assert not manager_cls._has_kerberos_file_cache_magic(str(tmp_path / "link.cc"))
+    assert not manager_cls._has_kerberos_file_cache_magic(str(tmp_path / "fifo.cc"))

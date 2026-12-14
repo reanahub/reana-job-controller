@@ -25,7 +25,15 @@ from reana_commons.config import HTCONDOR_JOB_FLAVOURS
 from reana_job_controller.errors import ComputingBackendSubmissionValueError
 from reana_job_controller.job_manager import JobManager
 from reana_job_controller.schemas import htcondor_quantity_to_unit
-from reana_job_controller.utils import initialize_krb5_token
+from reana_commons import workspace as workspace_utils
+from reana_commons.errors import REANAWorkspaceError
+
+from reana_job_controller.utils import (
+    initialize_krb5_token,
+    is_refused_symlink,
+    open_regular_file,
+    read_workspace_text,
+)
 
 thread_local = threading.local()
 
@@ -410,13 +418,19 @@ class HTCondorJobManagerCERN(JobManager):
         ]
 
     @staticmethod
-    def _hash_file(path):
-        """Return the SHA-256 digest of a file."""
+    def _hash_file_object(file_object):
+        """Return the SHA-256 digest of an open file."""
         digest = hashlib.sha256()
-        with open(path, "rb") as file_object:
-            for chunk in iter(lambda: file_object.read(1024 * 1024), b""):
-                digest.update(chunk)
+        for chunk in iter(lambda: file_object.read(1024 * 1024), b""):
+            digest.update(chunk)
         return digest.hexdigest()
+
+    @classmethod
+    def _hash_file(cls, path):
+        """Return the SHA-256 digest of a regular file, without following links."""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with open_regular_file(fd, "rb") as file_object:
+            return cls._hash_file_object(file_object)
 
     @staticmethod
     def _file_signature(path):
@@ -434,7 +448,13 @@ class HTCondorJobManagerCERN(JobManager):
     @classmethod
     def _files_equal(cls, first_path, second_path):
         """Return whether two regular files have identical contents."""
-        if os.path.getsize(first_path) != os.path.getsize(second_path):
+        first_stat = os.stat(first_path, follow_symlinks=False)
+        second_stat = os.stat(second_path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(first_stat.st_mode)
+            or not stat.S_ISREG(second_stat.st_mode)
+            or first_stat.st_size != second_stat.st_size
+        ):
             return False
         return cls._hash_file(first_path) == cls._hash_file(second_path)
 
@@ -555,11 +575,22 @@ class HTCondorJobManagerCERN(JobManager):
     def _verify_unchanged_input_symlink(self, relative_path, returned_path):
         """Reject changed content returned for an input file symlink."""
         destination = os.path.join(self.workflow_workspace, relative_path)
-        if not os.path.islink(destination) or not os.path.isfile(destination):
+        if not os.path.islink(destination):
+            self._raise_concurrent_modification(relative_path)
+        # Compare with the link's target only while it is in the workspace, and
+        # read it without following any further links.
+        workspace = os.path.realpath(self.workflow_workspace)
+        target = os.path.relpath(os.path.realpath(destination), workspace)
+        if target.split(os.sep, 1)[0] in (os.curdir, os.pardir):
             self._raise_concurrent_modification(relative_path)
         try:
-            files_equal = self._files_equal(returned_path, destination)
-        except OSError:
+            with workspace_utils.open_file(
+                self.workflow_workspace, target, "rb"
+            ) as target_file:
+                files_equal = self._hash_file(returned_path) == self._hash_file_object(
+                    target_file
+                )
+        except (OSError, ValueError, REANAWorkspaceError):
             files_equal = False
         if not files_equal:
             self._raise_concurrent_modification(relative_path)
@@ -693,8 +724,20 @@ class HTCondorJobManagerCERN(JobManager):
 
     @staticmethod
     def _has_kerberos_file_cache_magic(path):
-        """Return whether a file starts with the Kerberos ccache marker."""
-        with open(path, "rb") as cache_file:
+        """Return whether a regular file starts with the Kerberos ccache marker."""
+        try:
+            fd = os.open(
+                path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            )
+        except OSError as error:
+            if is_refused_symlink(error):
+                return False
+            raise
+        try:
+            cache_file = open_regular_file(fd, "rb")
+        except ValueError:
+            return False
+        with cache_file:
             magic = cache_file.read(2)
         return len(magic) == 2 and magic[0] == 0x05 and 1 <= magic[1] <= 4
 
@@ -714,6 +757,23 @@ class HTCondorJobManagerCERN(JobManager):
 
         return ",".join(input_files)
 
+    def _create_wrapper_file(self, mode):
+        """Create the job wrapper file, refusing any existing file or link."""
+        directory_fd = os.open(
+            self.file_transfer_workspace,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+        try:
+            fd = os.open(
+                self.wrapper_filename,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o666,
+                dir_fd=directory_fd,
+            )
+        finally:
+            os.close(directory_fd)
+        return os.fdopen(fd, mode)
+
     def _copy_wrapper_file(self):
         """Write the job wrapper into its per-job transfer directory.
 
@@ -729,7 +789,7 @@ class HTCondorJobManagerCERN(JobManager):
                     wrapper = self._with_kerberos_cache_cleanup(
                         wrapper.decode("utf-8")
                     ).encode("utf-8")
-                with open(self.wrapper_path, "wb") as wrapper_file:
+                with self._create_wrapper_file("wb") as wrapper_file:
                     wrapper_file.write(wrapper)
             else:
                 docker_img = shlex.quote(self.docker_img)
@@ -787,7 +847,7 @@ singularity exec \\
     {docker_img} \\
     bash -c {command}
 """.format(docker_img=docker_img, command=command)
-                with open(self.wrapper_path, "w") as wrapper_file:
+                with self._create_wrapper_file("w") as wrapper_file:
                     wrapper_file.write(template)
         except Exception as e:
             logging.error(
@@ -945,18 +1005,14 @@ fi"""
             raise ValueError("Missing 'workspace' parameter")
         workspace = kwargs["workspace"]
 
-        stderr_file = os.path.join(
-            workspace, "reana_job." + str(backend_job_id) + ".0.err"
-        )
-        stdout_file = os.path.join(
-            workspace, "reana_job." + str(backend_job_id) + ".0.out"
-        )
-        log_files = [stderr_file, stdout_file]
+        log_files = [
+            "reana_job." + str(backend_job_id) + ".0.err",
+            "reana_job." + str(backend_job_id) + ".0.out",
+        ]
         job_log = ""
         try:
             for file in log_files:
-                with open(file, "r") as log_file:
-                    job_log += log_file.read()
+                job_log += read_workspace_text(workspace, file)
             return job_log
         except Exception as e:
             msg = "Job logs of {} were not found. {}".format(backend_job_id, e)
