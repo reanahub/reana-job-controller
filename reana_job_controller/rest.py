@@ -11,6 +11,7 @@
 import copy
 import json
 import logging
+import os
 import threading
 
 import marshmallow
@@ -113,6 +114,25 @@ class JobCreationCondition:
 job_creation_condition = JobCreationCondition()
 
 
+def _check_current_workflow(workflow_uuid, workflow_workspace):
+    """Return why a job is refused, or None if it belongs to the current workflow.
+
+    The workflow controller passes the current workflow to the job controller
+    in ``REANA_WORKFLOW_UUID`` and ``REANA_WORKFLOW_WORKSPACE``.
+    """
+    current_uuid = os.getenv("REANA_WORKFLOW_UUID")
+    current_workspace = os.getenv("REANA_WORKFLOW_WORKSPACE")
+    if not current_uuid or not current_workspace:
+        return "The job controller does not know the current workflow."
+    if str(workflow_uuid) != current_uuid:
+        return "The job does not belong to the current workflow."
+    if not isinstance(workflow_workspace, str) or os.path.normpath(
+        workflow_workspace
+    ) != os.path.normpath(current_workspace):
+        return "The job workspace is not the workspace of the current workflow."
+    return None
+
+
 @blueprint.route("/job_cache", methods=["GET"])
 def check_if_cached():
     r"""Check if job is cached.
@@ -162,9 +182,18 @@ def check_if_cached():
             Request failed. Internal controller error.
 
     """
+    if not config.CACHE_ENABLED:
+        return jsonify({"cached": False, "result_path": None}), 200
+    # Look only in the workspace of the current workflow.
+    refusal = _check_current_workflow(
+        os.getenv("REANA_WORKFLOW_UUID"), request.args.get("workflow_workspace")
+    )
+    if refusal:
+        logging.warning("Job cache check refused: %s", refusal)
+        return jsonify({"cached": False, "result_path": None}), 200
     job_spec = json.loads(request.args["job_spec"])
     workflow_json = json.loads(request.args["workflow_json"])
-    workflow_workspace = request.args["workflow_workspace"]
+    workflow_workspace = os.getenv("REANA_WORKFLOW_WORKSPACE")
     result = job_is_cached(job_spec, workflow_json, workflow_workspace)
     if result:
         return (
@@ -293,6 +322,15 @@ def create_job():  # noqa
         job_request = job_request_schema.load(json_data)
     except marshmallow.ValidationError as e:
         return jsonify({"message": e.messages}), 400
+
+    # Verify that the job belongs to the current workflow, and use its workspace.
+    refusal = _check_current_workflow(
+        job_request["workflow_uuid"], job_request["workflow_workspace"]
+    )
+    if refusal:
+        logging.warning("Job submission refused: %s", refusal)
+        return jsonify({"message": refusal}), 403
+    job_request["workflow_workspace"] = os.getenv("REANA_WORKFLOW_WORKSPACE")
 
     vetted_images = current_app.config["REANA_VETTED_CONTAINER_IMAGES"]
     docker_img = job_request["docker_img"]

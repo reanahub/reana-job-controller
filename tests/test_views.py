@@ -145,6 +145,171 @@ def test_shutdown_cleans_htcondor_file_transfer(app):
     job_manager.cleanup_file_transfer.assert_called_once_with()
 
 
+def _post_job(app, job_spec, backend):
+    """Post ``job_spec`` to a test backend, stopping before job execution."""
+    job_spec["compute_backend"] = "test"
+    job_spec["cmd"] = serialise_job_command("ls")
+    with (
+        patch.dict(
+            app.config,
+            {
+                "REANA_VETTED_CONTAINER_IMAGES": {"enabled": False, "allowlist": []},
+                "SUPPORTED_COMPUTE_BACKENDS": ["test"],
+                "COMPUTE_BACKENDS": {"test": lambda: backend},
+            },
+        ),
+        patch("reana_job_controller.rest.get_cached_user_secrets", return_value={}),
+        patch(
+            "reana_job_controller.rest.job_creation_condition.start_creation",
+            return_value=False,
+        ),
+        app.test_client() as client,
+    ):
+        return client.post(
+            url_for("jobs.create_job"),
+            content_type="application/json",
+            data=json.dumps(job_spec),
+        )
+
+
+@pytest.mark.parametrize(
+    "request_values, unset_variables, message",
+    [
+        (
+            {"workflow_uuid": "other_workflow"},
+            (),
+            "The job does not belong to the current workflow.",
+        ),
+        (
+            {"workflow_workspace": "other_workspace"},
+            (),
+            "The job workspace is not the workspace of the current workflow.",
+        ),
+        (
+            {"workflow_workspace": "workflow_workspace/../other_workspace"},
+            (),
+            "The job workspace is not the workspace of the current workflow.",
+        ),
+        (
+            {},
+            ("REANA_WORKFLOW_UUID",),
+            "The job controller does not know the current workflow.",
+        ),
+        (
+            {},
+            ("REANA_WORKFLOW_WORKSPACE",),
+            "The job controller does not know the current workflow.",
+        ),
+    ],
+)
+@patch("reana_job_controller.schemas.REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT", "10")
+@patch(
+    "reana_job_controller.schemas.REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT", "20"
+)
+def test_create_job_refuses_jobs_of_other_workflows(
+    app, job_spec, monkeypatch, request_values, unset_variables, message
+):
+    """Refuse jobs that do not belong to the current workflow."""
+    job_spec.update(request_values)
+    for name in unset_variables:
+        monkeypatch.delenv(name)
+    backend = Mock()
+
+    response = _post_job(app, job_spec, backend)
+
+    assert response.status_code == 403
+    assert response.json == {"message": message}
+    backend.assert_not_called()
+
+
+@patch("reana_job_controller.schemas.REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT", "10")
+@patch(
+    "reana_job_controller.schemas.REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT", "20"
+)
+def test_create_job_uses_current_workspace(app, job_spec):
+    """Give the backend the workspace of the current workflow."""
+    job_spec["workflow_workspace"] = "workflow_workspace/"
+    backend = Mock()
+
+    _post_job(app, job_spec, backend)
+
+    backend.assert_called_once()
+    assert backend.call_args.kwargs["workflow_workspace"] == "workflow_workspace"
+
+
+@patch("reana_job_controller.schemas.REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT", "10")
+@patch(
+    "reana_job_controller.schemas.REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT", "20"
+)
+def test_create_job_refuses_other_workflows_before_logging(app, job_spec):
+    """Refuse jobs of other workflows before writing errors to workflow logs."""
+    job_spec["workflow_uuid"] = "other_workflow"
+    job_spec["compute_backend"] = "unsupported"
+    job_spec["cmd"] = serialise_job_command("ls")
+    with (
+        patch.dict(
+            app.config,
+            {
+                "REANA_VETTED_CONTAINER_IMAGES": {"enabled": False, "allowlist": []},
+                "SUPPORTED_COMPUTE_BACKENDS": ["test"],
+            },
+        ),
+        patch("reana_job_controller.rest.update_workflow_logs") as update_workflow_logs,
+        app.test_client() as client,
+    ):
+        response = client.post(
+            url_for("jobs.create_job"),
+            content_type="application/json",
+            data=json.dumps(job_spec),
+        )
+
+    assert response.status_code == 403
+    update_workflow_logs.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "cache_enabled, workspace, unset_variables, checked",
+    [
+        (False, "workflow_workspace", (), False),
+        (True, "other_workspace", (), False),
+        (True, None, (), False),
+        (True, "workflow_workspace", ("REANA_WORKFLOW_UUID",), False),
+        (True, "workflow_workspace", ("REANA_WORKFLOW_WORKSPACE",), False),
+        (True, "workflow_workspace/", (), True),
+    ],
+)
+def test_job_cache_looks_only_in_current_workspace(
+    app, monkeypatch, cache_enabled, workspace, unset_variables, checked
+):
+    """Check the job cache only when enabled, and only in the current workspace."""
+    for name in unset_variables:
+        monkeypatch.delenv(name)
+    query_string = {
+        # Refused checks answer before parsing the job specification.
+        "job_spec": json.dumps({}) if checked else "{",
+        "workflow_json": json.dumps({}),
+    }
+    if workspace is not None:
+        query_string["workflow_workspace"] = workspace
+    with (
+        patch("reana_job_controller.rest.config.CACHE_ENABLED", cache_enabled),
+        patch(
+            "reana_job_controller.rest.job_is_cached", return_value=None
+        ) as job_is_cached,
+        app.test_client() as client,
+    ):
+        response = client.get(
+            url_for("jobs.check_if_cached"), query_string=query_string
+        )
+
+    assert response.status_code == 200
+    assert response.json == {"cached": False, "result_path": None}
+    if checked:
+        job_is_cached.assert_called_once_with({}, {}, "workflow_workspace")
+    else:
+        job_is_cached.assert_not_called()
+
+
 @patch("reana_job_controller.schemas.REANA_KUBERNETES_JOBS_TIMEOUT_LIMIT", "10")
 @patch(
     "reana_job_controller.schemas.REANA_KUBERNETES_JOBS_MAX_USER_TIMEOUT_LIMIT", "20"

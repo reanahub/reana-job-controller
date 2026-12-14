@@ -37,6 +37,13 @@ def mocked_job():
     return job_id
 
 
+@pytest.fixture(autouse=True)
+def current_workflow(monkeypatch):
+    """Set the current workflow of the job controller, matching ``job_spec``."""
+    monkeypatch.setenv("REANA_WORKFLOW_UUID", "workflow_uuid")
+    monkeypatch.setenv("REANA_WORKFLOW_WORKSPACE", "workflow_workspace")
+
+
 @pytest.fixture()
 def job_spec():
     """Job spec dict."""
