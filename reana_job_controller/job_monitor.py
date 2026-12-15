@@ -29,6 +29,7 @@ from reana_job_controller.config import (
     SLURM_SSH_TIMEOUT,
     SLURM_SSH_BANNER_TIMEOUT,
     SLURM_SSH_AUTH_TIMEOUT,
+    C4P_LOGIN_NODE_HOST_KEYS,
     C4P_LOGIN_NODE_HOSTNAME,
     C4P_LOGIN_NODE_PORT,
     C4P_SSH_TIMEOUT,
@@ -570,6 +571,7 @@ class JobMonitorCompute4PUNCH(JobMonitor):
         c4p_connection = SSHClient(
             hostname=C4P_LOGIN_NODE_HOSTNAME,
             port=C4P_LOGIN_NODE_PORT,
+            host_keys=C4P_LOGIN_NODE_HOST_KEYS,
             timeout=C4P_SSH_TIMEOUT,
             banner_timeout=C4P_SSH_BANNER_TIMEOUT,
             auth_timeout=C4P_SSH_AUTH_TIMEOUT,

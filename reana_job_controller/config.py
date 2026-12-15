@@ -300,6 +300,12 @@ C4P_LOGIN_NODE_HOSTNAME = os.getenv("C4P_LOGIN_NODE", "c4p-login.gridka.de")
 C4P_LOGIN_NODE_PORT = os.getenv("C4P_LOGIN_NODE_PORT", "22")
 """Port of C4P login node."""
 
+C4P_LOGIN_NODE_HOST_KEYS = os.getenv("C4P_HOST_KEYS", "")
+"""Accepted SSH host keys of the C4P login node, one per line.
+
+The format is the one of ``SLURM_HOST_KEYS``. If empty, any host key is
+accepted."""
+
 C4P_SSH_TIMEOUT = float(os.getenv("C4P_SSH_TIMEOUT", "60"))
 """Seconds to wait for C4P SSH TCP connection."""
 

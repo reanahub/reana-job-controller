@@ -22,6 +22,7 @@ from reana_db.models import Workflow
 from reana_job_controller.job_manager import JobManager
 from reana_job_controller.utils import SSHClient, motley_cue_auth_strategy_factory
 from reana_job_controller.config import (
+    C4P_LOGIN_NODE_HOST_KEYS,
     C4P_LOGIN_NODE_HOSTNAME,
     C4P_LOGIN_NODE_PORT,
     C4P_SSH_TIMEOUT,
@@ -100,6 +101,7 @@ class Compute4PUNCHJobManager(JobManager):
         self.c4p_connection = SSHClient(
             hostname=C4P_LOGIN_NODE_HOSTNAME,
             port=C4P_LOGIN_NODE_PORT,
+            host_keys=C4P_LOGIN_NODE_HOST_KEYS,
             timeout=C4P_SSH_TIMEOUT,
             banner_timeout=C4P_SSH_BANNER_TIMEOUT,
             auth_timeout=C4P_SSH_AUTH_TIMEOUT,

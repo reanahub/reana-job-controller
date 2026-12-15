@@ -20,6 +20,7 @@ from reana_commons.errors import REANAWorkspaceError
 import reana_job_controller.utils as utils
 from reana_job_controller.compute4punch_job_manager import Compute4PUNCHJobManager
 from reana_job_controller.config import SLURM_PARTITION
+from reana_job_controller.job_monitor import JobMonitorCompute4PUNCH
 from reana_job_controller.utils import MultilineFormatter
 
 """REANA-Job-Controller utils tests."""
@@ -392,6 +393,29 @@ def test_compute4punch_uploads_mytoken_through_standard_input(monkeypatch):
     job_manager.c4p_connection.exec_command.assert_called_once_with(
         "/usr/local/bin/reana_upload_mytoken", stdin_data="dummy-token\n"
     )
+
+
+@pytest.mark.parametrize("module", ["compute4punch_job_manager", "job_monitor"])
+def test_compute4punch_connections_verify_configured_host_keys(monkeypatch, module):
+    """Test every Compute4PUNCH connection gets the configured host keys."""
+
+    class ConnectionAttempt(Exception):
+        """Stop once the connection is attempted."""
+
+    ssh_client = mock.Mock(side_effect=ConnectionAttempt)
+    module_path = f"reana_job_controller.{module}"
+    monkeypatch.setattr(f"{module_path}.SSHClient", ssh_client)
+    monkeypatch.setattr(f"{module_path}.motley_cue_auth_strategy_factory", mock.Mock())
+    monkeypatch.setattr(f"{module_path}.C4P_LOGIN_NODE_HOST_KEYS", "ssh-ed25519 AAAA")
+    with pytest.raises(ConnectionAttempt):
+        if module == "job_monitor":
+            monitor_class = JobMonitorCompute4PUNCH.__closure__[0].cell_contents
+            monitor_class.watch_jobs(mock.Mock(), {})
+        else:
+            Compute4PUNCHJobManager(
+                workflow_uuid="uuid", workflow_workspace="/workspace"
+            )
+    assert ssh_client.call_args.kwargs["host_keys"] == "ssh-ed25519 AAAA"
 
 
 def test_slurm_partition_uses_current_cern_default():
