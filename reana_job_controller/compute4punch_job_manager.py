@@ -13,14 +13,23 @@ import re
 
 from paramiko.sftp_client import SFTPClient
 from shlex import quote
-from stat import S_ISDIR
-from typing import Iterable
+from stat import S_ISDIR, S_ISLNK, S_ISREG
+from typing import Iterable, List, Tuple
 
-from reana_commons.workspace import is_directory, open_file, walk
+from reana_commons.errors import REANAWorkspaceError
+from reana_commons.workspace import lstat, makedirs, open_fd, walk
 from reana_db.database import Session
 from reana_db.models import Workflow
 from reana_job_controller.job_manager import JobManager
-from reana_job_controller.utils import SSHClient, motley_cue_auth_strategy_factory
+from reana_job_controller.utils import (
+    SSHClient,
+    motley_cue_auth_strategy_factory,
+    open_regular_file,
+    read_workspace_text,
+    replace_workspace_file,
+    resolve_workspace_entry,
+    update_workflow_logs,
+)
 from reana_job_controller.config import (
     C4P_LOGIN_NODE_HOST_KEYS,
     C4P_LOGIN_NODE_HOSTNAME,
@@ -169,16 +178,15 @@ class Compute4PUNCHJobManager(JobManager):
         try:
             for log in ("out", "err"):
                 filepath = f"logs/{backend_job_id}.{log}"
-                with open_file(workspace, filepath) as f:
-                    job_log += f.read()
+                job_log += read_workspace_text(workspace, filepath)
             return job_log
-        except FileNotFoundError as e:
-            msg = f"Job logs of {backend_job_id} were not found. {e}"
+        except (OSError, REANAWorkspaceError) as e:
+            msg = f"Job logs of {backend_job_id} could not be read. {e}"
             logging.error(msg, exc_info=True)
             return msg
 
     @classmethod
-    def get_outputs(cls, c4p_connection, src, dest) -> None:
+    def get_outputs(cls, c4p_connection, src, dest) -> List[str]:
         """
         Transfer job outputs from Compute4PUNCH to local REANA workspace.
 
@@ -188,11 +196,16 @@ class Compute4PUNCHJobManager(JobManager):
         :type src: str
         :param dest: Destination directory
         :type dest: str
+        :return: Outputs that cannot be stored in the workspace. Errors of the
+            connection are raised instead, as the transfer may be tried again.
         """
         sftp_client = c4p_connection.ssh_client.open_sftp()
-        sftp_client.chdir(src)
         try:
-            cls._download_output_directory(sftp_client, src, dest)
+            os.makedirs(dest, exist_ok=True)
+            try:
+                return cls._download_output_directory(sftp_client, src, dest)
+            except OSError as error:
+                return cls._failed_output(sftp_client, src, error)
         finally:
             sftp_client.close()
 
@@ -298,19 +311,37 @@ class Compute4PUNCHJobManager(JobManager):
             f"mkdir -p {os.path.join(self.c4p_abs_workspace_path, 'logs')}"
         )
 
+    @staticmethod
+    def _failed_output(sftp_client: SFTPClient, path: str, error: Exception):
+        """Report an output that cannot be stored, or raise connection errors."""
+        if sftp_client.get_channel().closed:
+            raise error
+        logging.warning("Could not download %s: %s", path, error)
+        return [path]
+
     @classmethod
     def _download_output_directory(
-        cls, sftp_client: SFTPClient, remote_dir: str, local_dir: str
-    ) -> None:
+        cls,
+        sftp_client: SFTPClient,
+        remote_dir: str,
+        workspace: str,
+        relative_dir: str = "",
+    ) -> List[str]:
         """
-        Download output directory and content to a local directory.
+        Download output directory and content into a workspace directory.
+
+        Nothing is written through symbolic links of the workspace: files replace
+        links of the same name, and directories in their place are not stored.
 
         :param sftp_client: SFTP client to use for downloading
         :type sftp_client: SFTPClient
         :param remote_dir: Remote directory to download
         :type remote_dir: str
-        :param local_dir: Local destination directory
-        :type local_dir: str
+        :param workspace: Workflow workspace
+        :type workspace: str
+        :param relative_dir: Destination directory in the workspace
+        :type relative_dir: str
+        :return: Outputs that cannot be stored in the workspace
         """
         skipped_output_files = (
             "cluster.log",
@@ -322,17 +353,32 @@ class Compute4PUNCHJobManager(JobManager):
             "tmp",
             "var_tmp",
         )  # skip intermediate and temporary htcondor files
-        os.path.exists(local_dir) or os.makedirs(local_dir)
+        failed_outputs = []
         for item in filter(
             lambda x: x.filename not in skipped_output_files,
             sftp_client.listdir_attr(remote_dir),
         ):
+            if item.filename in (os.curdir, os.pardir) or os.sep in item.filename:
+                continue
             remote_path = os.path.join(remote_dir, item.filename)
-            local_path = os.path.join(local_dir, item.filename)
-            if S_ISDIR(item.st_mode):
-                cls._download_output_directory(sftp_client, remote_path, local_path)
-            else:
-                sftp_client.get(remote_path, local_path)
+            relative_path = os.path.join(relative_dir, item.filename)
+            try:
+                if S_ISDIR(item.st_mode or 0):
+                    makedirs(workspace, relative_path)
+                    failed_outputs += cls._download_output_directory(
+                        sftp_client, remote_path, workspace, relative_path
+                    )
+                else:
+                    replace_workspace_file(
+                        workspace,
+                        relative_path,
+                        lambda local_file, remote_path=remote_path: sftp_client.getfo(
+                            remote_path, local_file
+                        ),
+                    )
+            except (OSError, REANAWorkspaceError) as error:
+                failed_outputs += cls._failed_output(sftp_client, relative_path, error)
+        return failed_outputs
 
     @staticmethod
     def _encode_cmd(cmd: str) -> str:
@@ -346,16 +392,50 @@ class Compute4PUNCHJobManager(JobManager):
         return f"echo {encoded_cmd} | base64 -d | bash"
 
     def _get_job_inputs(self) -> Iterable:
-        """Collect all input files in the local REANA workspace."""
+        """Collect all input files in the local REANA workspace.
+
+        Symbolic links to files of the workspace are uploaded as these files. Other
+        symbolic links are not uploaded, and are reported in the workflow logs.
+        """
         skipped_input_files = (".job.ad", ".machine.ad", ".chirp.config")
-        return list(
-            filter(
-                lambda x: x not in skipped_input_files,
-                walk(
-                    workspace=self.workflow_workspace,
-                ),
+        job_inputs, skipped_links = [], []
+        for job_input in walk(workspace=self.workflow_workspace):
+            if job_input in skipped_input_files:
+                continue
+            mode, target_mode = self._get_input_modes(job_input)
+            if S_ISLNK(mode):
+                (job_inputs if S_ISREG(target_mode) else skipped_links).append(
+                    job_input
+                )
+            elif S_ISREG(mode) or S_ISDIR(mode):
+                job_inputs.append(job_input)
+            else:
+                logging.warning("Not uploading %s, not a regular file.", job_input)
+        if skipped_links:
+            message = (
+                "The Compute4PUNCH backend uploads symbolic links only if they point "
+                "to files in the workspace, and did not upload: {}".format(
+                    ", ".join(sorted(skipped_links))
+                )
             )
-        )
+            logging.warning(message)
+            update_workflow_logs(self.workflow_uuid, message + "\n")
+        return job_inputs
+
+    def _get_input_modes(self, job_input: str) -> Tuple[int, int]:
+        """Return the modes of an input and of what it leads to, 0 if missing."""
+        modes = []
+        for path in (
+            job_input,
+            resolve_workspace_entry(self.workflow_workspace, job_input),
+        ):
+            try:
+                modes.append(
+                    lstat(self.workflow_workspace, path).st_mode if path else 0
+                )
+            except (FileNotFoundError, NotADirectoryError, REANAWorkspaceError):
+                modes.append(0)
+        return tuple(modes)
 
     def _upload_mytoken(self) -> None:
         """Upload the mytoken of the user, read by the command from its input."""
@@ -367,20 +447,23 @@ class Compute4PUNCHJobManager(JobManager):
     def _upload_job_inputs(self, job_inputs: Iterable) -> None:
         """Upload job inputs to Compute4PUNCH."""
         sftp_client = self.c4p_connection.ssh_client.open_sftp()
-        sftp_client.chdir(self.c4p_rel_workspace_path)
         try:
+            sftp_client.chdir(self.c4p_rel_workspace_path)
             for job_input in job_inputs:
-                if is_directory(self.workflow_workspace, job_input):
+                local_path = resolve_workspace_entry(self.workflow_workspace, job_input)
+                if local_path is None:
+                    raise ValueError(f"Input {job_input} leaves the workspace.")
+                if S_ISDIR(lstat(self.workflow_workspace, local_path).st_mode):
                     try:  # check if directory already exists
                         sftp_client.stat(job_input)
                     except FileNotFoundError:
                         sftp_client.mkdir(job_input)
-                    finally:
-                        continue
                 else:
-                    local_path = os.path.join(self.workflow_workspace, job_input)
                     remote_path = os.path.join(self.c4p_abs_workspace_path, job_input)
-                    sftp_client.put(local_path, remote_path)
+                    with open_regular_file(
+                        open_fd(self.workflow_workspace, local_path), "rb"
+                    ) as local_file:
+                        sftp_client.putfo(local_file, remote_path)
         finally:
             sftp_client.close()
 

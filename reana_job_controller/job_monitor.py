@@ -629,26 +629,47 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                         else:
                             continue
                         if job_status in ("failed", "finished"):
-                            workflow_workspace = job_db[reana_job_id][
-                                "obj"
-                            ].workflow_workspace
-                            self.job_manager_cls.get_outputs(
-                                c4p_connection=c4p_connection,
-                                src=self.job_manager_cls.C4P_WORKSPACE_PATH,
-                                dest=workflow_workspace,
-                            )
-                            update_job_status(reana_job_id, job_status)
-                            job_db[reana_job_id]["deleted"] = True
-                            store_job_logs(
-                                logs=self.job_manager_cls.get_logs(
-                                    backend_job_id=c4p_job_id,
-                                    workspace=workflow_workspace,
-                                ),
-                                job_id=reana_job_id,
+                            self._finish_job(
+                                job_db,
+                                reana_job_id,
+                                c4p_job_id,
+                                job_status,
+                                c4p_connection,
                             )
             except Exception as ex:
                 logging.error("Unexpected error: {}".format(ex), exc_info=True)
             time.sleep(120)
+
+    def _finish_job(self, job_db, reana_job_id, c4p_job_id, job_status, c4p_connection):
+        """Store the outputs, status and logs of a completed job.
+
+        If the connection fails, the job is left to the next iteration. A job
+        whose outputs cannot all be stored has failed.
+        """
+        workflow_workspace = job_db[reana_job_id]["obj"].workflow_workspace
+        try:
+            failed_outputs = self.job_manager_cls.get_outputs(
+                c4p_connection=c4p_connection,
+                src=self.job_manager_cls.C4P_WORKSPACE_PATH,
+                dest=workflow_workspace,
+            )
+        except Exception:
+            logging.exception(f"Could not download the outputs of job {c4p_job_id}.")
+            return
+        try:
+            logs = self.job_manager_cls.get_logs(
+                backend_job_id=c4p_job_id, workspace=workflow_workspace
+            )
+        except Exception as error:
+            logging.exception(f"Could not read the logs of job {c4p_job_id}.")
+            logs = f"The job logs could not be read: {error}"
+        if failed_outputs:
+            job_status = "failed"
+            logs += "\nThe following outputs could not be stored in the workspace: "
+            logs += ", ".join(sorted(failed_outputs))
+        update_job_status(reana_job_id, job_status)
+        job_db[reana_job_id]["deleted"] = True
+        store_job_logs(logs=logs, job_id=reana_job_id)
 
 
 def query_c4p_jobs(*backend_job_ids: str, ssh_client: SSHClient):

@@ -534,6 +534,19 @@ def symlink_target_in_workspace(workspace, relative_dir, target):
     return relative_target
 
 
+def resolve_workspace_entry(workspace, relative_path):
+    """Return the workspace path that an entry leads to, or None if it leaves it.
+
+    Symbolic links are resolved as by the operating system. The returned path
+    must still be opened without following links, as it may change meanwhile.
+    """
+    root = os.path.realpath(workspace)
+    resolved = os.path.realpath(os.path.join(root, relative_path))
+    if not resolved.startswith(root + os.sep):
+        return None
+    return os.path.relpath(resolved, root)
+
+
 def replace_workspace_symlink(workspace, relative_path, target):
     """Make a workspace entry a symbolic link to ``target``, never following links.
 

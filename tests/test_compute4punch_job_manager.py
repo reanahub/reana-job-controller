@@ -1,0 +1,297 @@
+# -*- coding: utf-8 -*-
+#
+# This file is part of REANA.
+# Copyright (C) 2026 CERN.
+#
+# REANA is free software; you can redistribute it and/or modify it
+# under the terms of the MIT License; see LICENSE file for more details.
+
+"""Tests of the Compute4PUNCH job manager."""
+
+import functools
+import os
+from stat import S_IFDIR, S_IFREG
+from unittest import mock
+
+import pytest
+
+from reana_job_controller.compute4punch_job_manager import Compute4PUNCHJobManager
+from reana_job_controller.job_monitor import JobMonitorCompute4PUNCH
+from reana_job_controller.utils import resolve_workspace_entry
+
+MODULE = "reana_job_controller.compute4punch_job_manager"
+
+
+@pytest.fixture
+def job_manager(workspace_with_links):
+    """Mock a job manager of a workspace holding links and a FIFO."""
+    workspace, _ = workspace_with_links
+    return mock.Mock(
+        workflow_workspace=workspace,
+        workflow_uuid="uuid",
+        c4p_abs_workspace_path="/remote",
+        c4p_rel_workspace_path="remote",
+    )
+
+
+def _remote_files(tree):
+    """Mock an SFTP client of remote directories, given as nested dictionaries."""
+    sftp = mock.Mock()
+    sftp.get_channel.return_value.closed = False
+
+    def find(path):
+        node = tree
+        for name in filter(None, os.path.relpath(path, "/remote").split(os.sep)):
+            node = node if name == os.curdir else node[name]
+        return node
+
+    sftp.listdir_attr.side_effect = lambda path: [
+        mock.Mock(filename=name, st_mode=S_IFDIR if isinstance(node, dict) else S_IFREG)
+        for name, node in find(path).items()
+    ]
+
+    def getfo(path, local_file):
+        if isinstance(find(path), Exception):
+            raise find(path)
+        local_file.write(find(path))
+
+    sftp.getfo.side_effect = getfo
+    return sftp
+
+
+def _read(*names):
+    """Read a file."""
+    with open(os.path.join(*names), "rb") as output:
+        return output.read()
+
+
+def test_upload_follows_links_only_to_workspace_files(job_manager, monkeypatch):
+    """Upload links to workspace files as files, and report all other links."""
+    update_workflow_logs = mock.Mock()
+    monkeypatch.setattr(f"{MODULE}.update_workflow_logs", update_workflow_logs)
+    workspace = job_manager.workflow_workspace
+    for name, target in {
+        "chain": "inside-link",
+        "dangling": "missing",
+        "dir-link": "code",
+        "loop": "loop",
+        "through-dir-link": "dir-link/analysis.py",
+    }.items():
+        os.symlink(target, os.path.join(workspace, name))
+    job_manager._get_input_modes = functools.partial(
+        Compute4PUNCHJobManager._get_input_modes, job_manager
+    )
+    uploaded = {}
+    sftp = job_manager.c4p_connection.ssh_client.open_sftp.return_value
+    sftp.stat.side_effect = FileNotFoundError
+    sftp.putfo.side_effect = lambda local_file, path: uploaded.update(
+        {path: local_file.read()}
+    )
+
+    job_inputs = Compute4PUNCHJobManager._get_job_inputs(job_manager)
+    Compute4PUNCHJobManager._upload_job_inputs(job_manager, job_inputs)
+
+    analysis, data = b"print('analysis')\n", b"data\n"
+    assert uploaded == {
+        "/remote/absolute-inside-link": data,
+        "/remote/chain": analysis,
+        "/remote/code/analysis.py": analysis,
+        "/remote/data.txt": data,
+        "/remote/inside-link": analysis,
+        "/remote/through-dir-link": analysis,
+    }
+    assert sorted(job_inputs) == sorted(
+        ["code"] + [os.path.relpath(path, "/remote") for path in uploaded]
+    )
+    sftp.mkdir.assert_called_once_with("code")
+    uuid, message = update_workflow_logs.call_args.args
+    assert uuid == "uuid"
+    assert message.endswith(
+        ": code/up-link, dangling, dir-link, loop, outside-dir, outside-link\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("data.txt", "data.txt"),
+        ("missing", "missing"),
+        ("inside-link", "code/analysis.py"),
+        ("absolute-inside-link", "data.txt"),
+        ("parent-of-link", "real/data.txt"),
+        ("outside-link", None),
+        ("outside-dir/secret", None),
+        ("code/up-link", None),
+        ("root-link", None),
+    ],
+)
+def test_resolve_workspace_entry(workspace_with_links, path, expected):
+    """Resolve links as the operating system, within the workspace only."""
+    workspace, _ = workspace_with_links
+    os.makedirs(os.path.join(workspace, "real", "sub"))
+    os.symlink("real/sub", os.path.join(workspace, "alias"))
+    os.symlink("alias/../data.txt", os.path.join(workspace, "parent-of-link"))
+    os.symlink(".", os.path.join(workspace, "root-link"))
+    assert resolve_workspace_entry(workspace, path) == expected
+
+
+def test_upload_reports_directory_errors(job_manager):
+    """Report remote directories that cannot be created, closing the session."""
+    sftp = job_manager.c4p_connection.ssh_client.open_sftp.return_value
+    sftp.stat.side_effect = FileNotFoundError
+    sftp.mkdir.side_effect = PermissionError("read-only")
+    with pytest.raises(PermissionError, match="read-only"):
+        Compute4PUNCHJobManager._upload_job_inputs(job_manager, ["code"])
+    sftp.close.assert_called_once_with()
+
+
+def test_upload_refuses_inputs_replaced_by_links(job_manager):
+    """Refuse an input that leaves the workspace since it was collected."""
+    with pytest.raises(ValueError, match="leaves the workspace"):
+        Compute4PUNCHJobManager._upload_job_inputs(job_manager, ["outside-link"])
+    sftp = job_manager.c4p_connection.ssh_client.open_sftp.return_value
+    sftp.putfo.assert_not_called()
+    sftp.close.assert_called_once_with()
+
+
+def test_download_never_writes_through_links(workspace_with_links):
+    """Replace links by output files, whatever the links point to."""
+    workspace, outside = workspace_with_links
+    connection = mock.Mock()
+    sftp = connection.ssh_client.open_sftp.return_value = _remote_files(
+        {
+            "cluster.log": b"skipped",
+            "data.txt": b"new data\n",
+            "absolute-inside-link": b"old data\n",
+            "outside-link": b"output\n",
+            "results": {"plots": {"plot.png": b"plot"}},
+        }
+    )
+
+    assert Compute4PUNCHJobManager.get_outputs(connection, "/remote", workspace) == []
+
+    assert _read(workspace, "data.txt") == b"new data\n"
+    assert _read(workspace, "absolute-inside-link") == b"old data\n"
+    assert _read(workspace, "outside-link") == b"output\n"
+    assert _read(workspace, "results", "plots", "plot.png") == b"plot"
+    assert not os.path.exists(os.path.join(workspace, "cluster.log"))
+    assert _read(outside, "secret") == b"OUTSIDE-WORKSPACE\n"
+    sftp.close.assert_called_once_with()
+
+
+def test_download_continues_after_failed_outputs(workspace_with_links):
+    """Return the outputs that cannot be stored, and store the other ones."""
+    workspace, outside = workspace_with_links
+    connection = mock.Mock()
+    connection.ssh_client.open_sftp.return_value = _remote_files(
+        {
+            "code": b"a file instead of a directory",
+            "data.txt": {"file": b"a directory instead of a file"},
+            "dangling": FileNotFoundError("remote link to a missing file"),
+            "outside-dir": {"new": b"a directory instead of a link"},
+            "result.txt": b"result\n",
+        }
+    )
+
+    failed = Compute4PUNCHJobManager.get_outputs(connection, "/remote", workspace)
+
+    assert failed == ["code", "data.txt/file", "dangling", "outside-dir"]
+    assert _read(workspace, "result.txt") == b"result\n"
+    assert _read(workspace, "data.txt") == b"data\n"
+    assert os.listdir(outside) == ["secret"]
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_download_raises_only_connection_errors(tmp_path, closed):
+    """Let the transfer be tried again only if the connection was lost."""
+    connection = mock.Mock()
+    sftp = connection.ssh_client.open_sftp.return_value
+    sftp.get_channel.return_value.closed = closed
+    sftp.listdir_attr.side_effect = OSError("no listing")
+    arguments = (connection, "/remote", str(tmp_path))
+    if closed:
+        with pytest.raises(OSError, match="no listing"):
+            Compute4PUNCHJobManager.get_outputs(*arguments)
+    else:
+        assert Compute4PUNCHJobManager.get_outputs(*arguments) == ["/remote"]
+    sftp.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "logs, expected",
+    [
+        ({"logs/1.0.out": b"out ", "logs/1.0.err": b"err"}, "out err"),
+        ({"logs/1.0.out": b"\xff", "logs/1.0.err": b""}, "\ufffd"),
+        ({"logs/1.0.out": b"out"}, "could not be read"),
+        ({"logs": b"a file instead of a directory"}, "could not be read"),
+        ({}, "could not be read"),
+    ],
+)
+def test_get_logs(tmp_path, logs, expected):
+    """Return the job logs, or why they cannot be read."""
+    for name, content in logs.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(content)
+    job_logs = Compute4PUNCHJobManager.get_logs("1.0", workspace=str(tmp_path))
+    assert expected in job_logs
+
+
+@pytest.mark.parametrize(
+    "outputs, log, status, expected_log",
+    [
+        ([], "job log", "finished", "job log"),
+        ([], ValueError("bad log"), "finished", "could not be read: bad log"),
+        (["b", "a"], "job log", "failed", "stored in the workspace: a, b"),
+        (["a"], ValueError("bad log"), "failed", "stored in the workspace: a"),
+        (EOFError("lost"), None, None, None),
+    ],
+)
+def test_monitor_finishes_every_completed_job(
+    monkeypatch, outputs, log, status, expected_log
+):
+    """Finish jobs whatever happens to the outputs and logs of the other ones."""
+    module = "reana_job_controller.job_monitor"
+    statuses, logs = {}, {}
+    job_db = {
+        name: {"backend_job_id": f"{name}.0", "obj": mock.Mock(), "deleted": False}
+        for name in ("first", "second")
+    }
+    monitor = mock.Mock()
+    monitor.job_manager_cls.get_outputs.side_effect = [outputs, []]
+    monitor.job_manager_cls.get_logs.side_effect = [log] * (log is not None) + [
+        "second"
+    ]
+    monitor_class = JobMonitorCompute4PUNCH.__closure__[0].cell_contents
+    monitor._finish_job = functools.partial(monitor_class._finish_job, monitor)
+    completed = {"JobStatus": "4", "ExitCode": "0"}
+    for name, value in {
+        "SSHClient": mock.Mock(),
+        "motley_cue_auth_strategy_factory": mock.Mock(),
+        "filter_jobs_to_watch": lambda *args, **kwargs: True,
+        "query_c4p_jobs": lambda *ids, **kwargs: dict.fromkeys(ids, completed),
+        "update_job_status": statuses.__setitem__,
+        "store_job_logs": lambda logs, job_id, stored=logs: stored.update(
+            {job_id: logs}
+        ),
+        "time.sleep": mock.Mock(side_effect=KeyboardInterrupt),
+    }.items():
+        monkeypatch.setattr(f"{module}.{name}", value)
+
+    with pytest.raises(KeyboardInterrupt):
+        monitor_class.watch_jobs(monitor, job_db)
+
+    assert statuses.get("first") == status
+    assert job_db["first"]["deleted"] is (status is not None)
+    if status:
+        assert expected_log in logs["first"]
+    assert statuses["second"] == "finished"
+    assert logs["second"] == "second"
+
+
+def test_download_creates_a_missing_workspace(tmp_path):
+    """Create the workspace directory if needed."""
+    connection = mock.Mock()
+    connection.ssh_client.open_sftp.return_value = _remote_files({"out.txt": b"out"})
+    workspace = tmp_path / "new" / "workspace"
+    Compute4PUNCHJobManager.get_outputs(connection, "/remote", str(workspace))
+    assert (workspace / "out.txt").read_bytes() == b"out"
