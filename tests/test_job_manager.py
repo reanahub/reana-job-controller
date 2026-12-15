@@ -1335,7 +1335,8 @@ def test_slurm_download_closes_connection_on_failure(monkeypatch, tmp_path):
     sftp = connection.ssh_client.open_sftp.return_value
     sftp.listdir_attr.side_effect = IOError("connection lost")
     monkeypatch.setattr(
-        "reana_job_controller.slurmcern_job_manager.SSHClient", lambda: connection
+        "reana_job_controller.slurmcern_job_manager.SSHClient",
+        lambda **kwargs: connection,
     )
     monkeypatch.setattr(SlurmJobManagerCERN, "REANA_WORKSPACE_PATH", str(tmp_path))
     monkeypatch.chdir(tmp_path)

@@ -19,6 +19,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 from logging import Formatter, LogRecord
 
 from io import StringIO
@@ -63,6 +64,24 @@ def singleton(cls):
         if cls not in instances:
             instances[cls] = cls(**kwargs)
         return instances[cls]
+
+    return getinstance
+
+
+def singleton_per_host(cls):
+    """Keep one instance of a connection class for every host name and port.
+
+    A workflow may use several compute backends reached through SSH, each of
+    them from the threads of its job manager and of its job monitor.
+    """
+    instances = {}
+    lock = threading.Lock()
+
+    def getinstance(hostname=None, port=None, **kwargs):
+        with lock:
+            if (hostname, port) not in instances:
+                instances[hostname, port] = cls(hostname=hostname, port=port, **kwargs)
+            return instances[hostname, port]
 
     return getinstance
 
@@ -247,7 +266,7 @@ def motley_cue_auth_strategy_factory(hostname):
     return MotleyCueTokenAuth()
 
 
-@singleton
+@singleton_per_host
 class SSHClient:
     """SSH Client."""
 

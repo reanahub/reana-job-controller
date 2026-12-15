@@ -42,6 +42,20 @@ from reana_job_controller.config import (
 )
 
 
+def _get_slurm_connection():
+    """Return the connection to the Slurm head node, connecting if needed."""
+    return SSHClient(
+        hostname=SLURM_HEADNODE_HOSTNAME,
+        gss_host=SLURM_HEADNODE_GSS_HOSTNAME,
+        host_keys=SLURM_HEADNODE_HOST_KEYS,
+        gss_deleg_creds=SLURM_HEADNODE_GSS_DELEGATE_CREDENTIALS,
+        port=SLURM_HEADNODE_PORT,
+        timeout=SLURM_SSH_TIMEOUT,
+        banner_timeout=SLURM_SSH_BANNER_TIMEOUT,
+        auth_timeout=SLURM_SSH_AUTH_TIMEOUT,
+    )
+
+
 class SlurmJobManagerCERN(JobManager):
     """Slurm job management."""
 
@@ -222,16 +236,7 @@ class SlurmJobManagerCERN(JobManager):
         """Execute / submit a job with Slurm."""
         self.cmd = self._encode_cmd(self.cmd)
         initialize_krb5_token(workflow_uuid=self.workflow_uuid)
-        self.slurm_connection = SSHClient(
-            hostname=SLURM_HEADNODE_HOSTNAME,
-            gss_host=SLURM_HEADNODE_GSS_HOSTNAME,
-            host_keys=SLURM_HEADNODE_HOST_KEYS,
-            gss_deleg_creds=SLURM_HEADNODE_GSS_DELEGATE_CREDENTIALS,
-            port=SLURM_HEADNODE_PORT,
-            timeout=SLURM_SSH_TIMEOUT,
-            banner_timeout=SLURM_SSH_BANNER_TIMEOUT,
-            auth_timeout=SLURM_SSH_AUTH_TIMEOUT,
-        )
+        self.slurm_connection = _get_slurm_connection()
         self._transfer_inputs()
         self._pull_image()
         self._dump_job_file()
@@ -364,7 +369,7 @@ class SlurmJobManagerCERN(JobManager):
     def get_outputs():
         """Transfer job outputs to REANA."""
         os.chdir(SlurmJobManagerCERN.REANA_WORKSPACE_PATH)
-        slurm_connection = SSHClient()
+        slurm_connection = _get_slurm_connection()
         sftp = slurm_connection.ssh_client.open_sftp()
         try:
             SlurmJobManagerCERN._download_dir(

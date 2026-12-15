@@ -246,6 +246,42 @@ def _ed25519_host_key():
     return line, key
 
 
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        [("slurm.example.org", "22"), ("c4p.example.org", "22")],
+        [("c4p.example.org", "22"), ("slurm.example.org", "22")],
+        [("login.example.org", "22"), ("login.example.org", "2222")],
+    ],
+)
+def test_ssh_client_keeps_one_connection_per_host(hosts):
+    """Test backends of different hosts do not share a connection."""
+    ssh_clients = [mock.MagicMock(), mock.MagicMock()]
+    paramiko_mock = mock.MagicMock()
+    paramiko_mock.SSHClient.side_effect = ssh_clients
+    with (
+        mock.patch.object(
+            utils.SSHClient.__closure__[0].cell_contents, "paramiko", paramiko_mock
+        ),
+        mock.patch.object(utils.socket, "gethostbyname_ex", side_effect=OSError),
+    ):
+        utils.SSHClient.__closure__[1].cell_contents.clear()
+        try:
+            clients = [
+                utils.SSHClient(hostname=host, port=port) for host, port in hosts
+            ]
+            again = [utils.SSHClient(hostname=host, port=port) for host, port in hosts]
+        finally:
+            utils.SSHClient.__closure__[1].cell_contents.clear()
+
+    assert clients == again
+    assert clients[0] is not clients[1]
+    for (hostname, port), ssh_client in zip(hosts, ssh_clients):
+        ssh_client.connect.assert_called_once()
+        assert ssh_client.connect.call_args.kwargs["hostname"] == hostname
+        assert ssh_client.connect.call_args.kwargs["port"] == port
+
+
 def test_ssh_client_can_keep_kerberos_credentials():
     """Test SSHClient does not delegate Kerberos credentials when told so."""
     _, connect = _connect_ssh_client(gss_deleg_creds=False)
