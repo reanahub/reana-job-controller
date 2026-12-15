@@ -263,12 +263,15 @@ class SSHClient:
         auth_strategy=None,
         gss_host=None,
         host_keys=None,
+        gss_deleg_creds=True,
     ):
         """Initialize ssh client.
 
         :param host_keys: Accepted host keys of the server, one per line, in
             the format of ``ssh-keyscan``. If empty, any host key is accepted.
+        :param gss_deleg_creds: Whether to delegate Kerberos credentials.
         """
+        self.gss_deleg_creds = gss_deleg_creds
         self.gss_host = gss_host or hostname
         if hostname:
             # resolve IPv4 address of DNS load-balanced Slurm nodes to ease connection troubles
@@ -366,6 +369,7 @@ class SSHClient:
             auth_timeout=self.auth_timeout,
             banner_timeout=self.banner_timeout,
             gss_auth=True,
+            gss_deleg_creds=self.gss_deleg_creds,
             gss_host=self.gss_host,
             gss_trust_dns=False,
             look_for_keys=False,

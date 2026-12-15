@@ -20,7 +20,11 @@ from reana_commons.errors import REANAWorkspaceError
 import reana_job_controller.utils as utils
 from reana_job_controller.compute4punch_job_manager import Compute4PUNCHJobManager
 from reana_job_controller.config import SLURM_PARTITION
-from reana_job_controller.job_monitor import JobMonitorCompute4PUNCH
+from reana_job_controller.job_monitor import (
+    JobMonitorCompute4PUNCH,
+    JobMonitorSlurmCERN,
+)
+from reana_job_controller.slurmcern_job_manager import SlurmJobManagerCERN
 from reana_job_controller.utils import MultilineFormatter
 
 """REANA-Job-Controller utils tests."""
@@ -103,6 +107,7 @@ def test_ssh_client_uses_resolved_ipv4_for_connection_and_hostname_for_gss():
         auth_timeout=None,
         banner_timeout=None,
         gss_auth=True,
+        gss_deleg_creds=True,
         gss_host="slurm.example.org",
         gss_trust_dns=False,
         look_for_keys=False,
@@ -144,6 +149,7 @@ def test_ssh_client_uses_reverse_dns_name_for_gss_when_available():
         auth_timeout=None,
         banner_timeout=None,
         gss_auth=True,
+        gss_deleg_creds=True,
         gss_host="slurmgate01.example.org",
         gss_trust_dns=False,
         look_for_keys=False,
@@ -188,6 +194,7 @@ def test_ssh_client_prefers_explicit_gss_host():
         auth_timeout=None,
         banner_timeout=None,
         gss_auth=True,
+        gss_deleg_creds=True,
         gss_host="slurmgate04.example.org",
         gss_trust_dns=False,
         look_for_keys=False,
@@ -237,6 +244,37 @@ def _ed25519_host_key():
         "ssh-ed25519", base64.b64decode(line.split()[1])
     )
     return line, key
+
+
+def test_ssh_client_can_keep_kerberos_credentials():
+    """Test SSHClient does not delegate Kerberos credentials when told so."""
+    _, connect = _connect_ssh_client(gss_deleg_creds=False)
+    assert connect.call_args.kwargs["gss_auth"] is True
+    assert connect.call_args.kwargs["gss_deleg_creds"] is False
+
+
+@pytest.mark.parametrize("delegate", [True, False])
+@pytest.mark.parametrize("module", ["slurmcern_job_manager", "job_monitor"])
+def test_slurm_connections_follow_delegation_setting(monkeypatch, module, delegate):
+    """Test every Slurm connection follows the credential delegation setting."""
+
+    class ConnectionAttempt(Exception):
+        """Stop once the connection is attempted."""
+
+    ssh_client = mock.Mock(side_effect=ConnectionAttempt)
+    module_path = f"reana_job_controller.{module}"
+    monkeypatch.setattr(f"{module_path}.SSHClient", ssh_client)
+    monkeypatch.setattr(
+        f"{module_path}.SLURM_HEADNODE_GSS_DELEGATE_CREDENTIALS", delegate
+    )
+    with pytest.raises(ConnectionAttempt):
+        if module == "job_monitor":
+            monitor_class = JobMonitorSlurmCERN.__closure__[0].cell_contents
+            monitor_class.watch_jobs(mock.Mock(), {})
+        else:
+            monkeypatch.setattr(f"{module_path}.initialize_krb5_token", mock.Mock())
+            SlurmJobManagerCERN.execute(mock.MagicMock())
+    assert ssh_client.call_args.kwargs["gss_deleg_creds"] is delegate
 
 
 def test_ssh_client_accepts_any_host_key_by_default():

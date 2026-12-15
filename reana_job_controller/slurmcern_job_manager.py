@@ -29,6 +29,7 @@ from reana_job_controller.utils import (
     walk_workspace,
 )
 from reana_job_controller.config import (
+    SLURM_HEADNODE_GSS_DELEGATE_CREDENTIALS,
     SLURM_HEADNODE_GSS_HOSTNAME,
     SLURM_HEADNODE_HOST_KEYS,
     SLURM_HEADNODE_HOSTNAME,
@@ -225,6 +226,7 @@ class SlurmJobManagerCERN(JobManager):
             hostname=SLURM_HEADNODE_HOSTNAME,
             gss_host=SLURM_HEADNODE_GSS_HOSTNAME,
             host_keys=SLURM_HEADNODE_HOST_KEYS,
+            gss_deleg_creds=SLURM_HEADNODE_GSS_DELEGATE_CREDENTIALS,
             port=SLURM_HEADNODE_PORT,
             timeout=SLURM_SSH_TIMEOUT,
             banner_timeout=SLURM_SSH_BANNER_TIMEOUT,

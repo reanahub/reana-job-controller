@@ -253,6 +253,14 @@ SLURM_HEADNODE_HOSTNAME = os.getenv("SLURM_HOSTNAME", "hpc-batch.cern.ch")
 SLURM_HEADNODE_GSS_HOSTNAME = os.getenv("SLURM_GSS_HOSTNAME")
 """Hostname of SLURM head-node Kerberos service principal used for SSH GSSAPI authentication."""
 
+SLURM_HEADNODE_GSS_DELEGATE_CREDENTIALS = bool(
+    strtobool(os.getenv("SLURM_GSS_DELEGATE_CREDENTIALS") or "true")
+)
+"""Whether to delegate the Kerberos credentials of users to the SLURM head node.
+
+SLURM jobs may need them to access storage systems such as EOS. Delegation can
+be turned off if the jobs do not access such systems."""
+
 SLURM_HEADNODE_PORT = os.getenv("SLURM_CLUSTER_PORT", "22")
 """Port of SLURM head node."""
 
