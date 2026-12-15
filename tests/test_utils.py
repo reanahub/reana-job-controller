@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from reana_commons.errors import REANAWorkspaceError
 
 import reana_job_controller.utils as utils
+from reana_job_controller.compute4punch_job_manager import Compute4PUNCHJobManager
 from reana_job_controller.config import SLURM_PARTITION
 from reana_job_controller.utils import MultilineFormatter
 
@@ -336,6 +337,61 @@ def test_ssh_client_exec_command_raises_remote_errors():
                 client.exec_command("failing command")
         finally:
             utils.SSHClient.__closure__[1].cell_contents.clear()
+
+
+@pytest.mark.parametrize(
+    "exit_status, remote_error, input_error, expected_error",
+    [
+        (0, b"", None, None),
+        (1, b"upload failed", None, "upload failed"),
+        (1, b"upload failed", OSError("Socket is closed"), "upload failed"),
+        (1, b"cannot use dummy-token", None, r"cannot use \[hidden\]"),
+        (-1, b"", OSError("Socket is closed"), "exited with status -1"),
+        (0, b"", OSError("Socket is closed"), "Socket is closed"),
+    ],
+)
+def test_ssh_client_exec_command_passes_standard_input(
+    caplog, exit_status, remote_error, input_error, expected_error
+):
+    """Test SSHClient passes standard input, never logging it, and reports errors."""
+    ssh_client = mock.MagicMock()
+    stdin, stdout, stderr = mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
+    stdin.write.side_effect = input_error
+    stdout.channel.recv_exit_status.return_value = exit_status
+    stdout.read.return_value = b"uploaded"
+    stderr.read.return_value = remote_error
+    ssh_client.exec_command.return_value = (stdin, stdout, stderr)
+    paramiko_mock = mock.MagicMock()
+    paramiko_mock.SSHClient.return_value = ssh_client
+
+    with mock.patch.object(
+        utils.SSHClient.__closure__[0].cell_contents, "paramiko", paramiko_mock
+    ):
+        utils.SSHClient.__closure__[1].cell_contents.clear()
+        try:
+            client = utils.SSHClient(hostname="login.example.org", port=22)
+            if expected_error:
+                with pytest.raises(Exception, match=expected_error):
+                    client.exec_command("upload", stdin_data="dummy-token\n")
+            else:
+                output = client.exec_command("upload", stdin_data="dummy-token\n")
+                assert output == "uploaded"
+        finally:
+            utils.SSHClient.__closure__[1].cell_contents.clear()
+
+    ssh_client.exec_command.assert_called_once_with("upload")
+    assert stdin.mock_calls == [mock.call.write("dummy-token\n"), mock.call.close()]
+    assert "dummy-token" not in caplog.text
+
+
+def test_compute4punch_uploads_mytoken_through_standard_input(monkeypatch):
+    """Test the user token is not part of the remote command."""
+    monkeypatch.setenv("HELMHOLTZ_TOP", "dummy-token")
+    job_manager = mock.Mock()
+    Compute4PUNCHJobManager._upload_mytoken(job_manager)
+    job_manager.c4p_connection.exec_command.assert_called_once_with(
+        "/usr/local/bin/reana_upload_mytoken", stdin_data="dummy-token\n"
+    )
 
 
 def test_slurm_partition_uses_current_cern_default():

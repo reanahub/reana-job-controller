@@ -1,5 +1,5 @@
 # This file is part of REANA.
-# Copyright (C) 2019, 2020, 2021, 2022, 2023, 2024 CERN.
+# Copyright (C) 2019, 2020, 2021, 2022, 2023, 2024, 2026 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
@@ -356,9 +356,10 @@ class Compute4PUNCHJobManager(JobManager):
         )
 
     def _upload_mytoken(self) -> None:
+        """Upload the mytoken of the user, read by the command from its input."""
         mytoken = os.environ.get("HELMHOLTZ_TOP")
         self.c4p_connection.exec_command(
-            f"/usr/local/bin/reana_upload_mytoken <<< {mytoken}"
+            "/usr/local/bin/reana_upload_mytoken", stdin_data=f"{mytoken}\n"
         )
 
     def _upload_job_inputs(self, job_inputs: Iterable) -> None:

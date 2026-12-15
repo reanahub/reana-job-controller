@@ -375,14 +375,44 @@ class SSHClient:
             disabled_algorithms=self.disabled_algorithms,
         )
 
-    def exec_command(self, command):
-        """Execute command and return exit code."""
+    @staticmethod
+    def _send_input(stdin, data):
+        """Send the whole standard input of a command, returning any error.
+
+        A command that exits before reading its input closes the connection.
+        """
+        error = None
+        for send in (lambda: stdin.write(data), stdin.close):
+            try:
+                send()
+            except (OSError, EOFError) as send_error:
+                error = error or send_error
+        return error
+
+    def exec_command(self, command, stdin_data=None):
+        """Execute a command and return its standard output.
+
+        :param stdin_data: Optional text passed to the command on its standard
+            input. Unlike the command, it is not logged when the command fails.
+        """
         if not self.ssh_client.get_transport().active:
             self.establish_connection()
         try:
             stdin, stdout, stderr = self.ssh_client.exec_command(command)
-            if stdout.channel.recv_exit_status() != 0:
-                raise Exception(stderr.read().decode("utf-8"))
+            input_error = None
+            if stdin_data is not None:
+                input_error = self._send_input(stdin, stdin_data)
+            exit_status = stdout.channel.recv_exit_status()
+            if exit_status != 0:
+                # Prefer the error of the command to the one of sending its input.
+                message = stderr.read().decode("utf-8")
+                if stdin_data and stdin_data.strip():
+                    message = message.replace(stdin_data.strip(), "[hidden]")
+                raise Exception(
+                    message or f"The command exited with status {exit_status}."
+                ) from input_error
+            if input_error:
+                raise input_error
             return stdout.read().decode("utf-8")
         except Exception as e:
             logging.error(
