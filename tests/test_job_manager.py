@@ -1133,6 +1133,18 @@ def test_kubernetes_get_job_logs_evicted(
     assert ("local scratch space (/tmp or /.cache)" in logs) is expects_scratch_hint
 
 
+def _mock_workflow_type(monkeypatch, workflow_type):
+    """Let the database return a workflow of the given type."""
+    db_engine = mock.MagicMock()
+    connection = db_engine.connect.return_value.__enter__.return_value
+    connection.execute.return_value.scalar_one.return_value = workflow_type
+    monkeypatch.setattr(
+        "reana_job_controller.slurmcern_job_manager.db_engine", db_engine
+    )
+    monkeypatch.setattr(SlurmJobManagerCERN, "_workflow_type", None)
+    return db_engine
+
+
 def _slurm_manager_for(workspace, monkeypatch):
     """Return a Slurm job manager for a workspace, with a mocked connection."""
     manager = object.__new__(SlurmJobManagerCERN)
@@ -1147,6 +1159,8 @@ def _slurm_manager_for(workspace, monkeypatch):
     )
     monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_HOME_PATH", "")
     monkeypatch.setattr(SlurmJobManagerCERN, "_transferred_files", {})
+    monkeypatch.setattr(SlurmJobManagerCERN, "_engine_state_directory", None)
+    _mock_workflow_type(monkeypatch, "serial")
     sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
     sftp.lstat.return_value = mock.Mock(st_mode=0)
     # Uploading changes into the workspace; restore the directory afterwards.
@@ -1259,6 +1273,71 @@ def test_slurm_upload_skips_unchanged_files(slurm_transfers):
 
     (slurm_transfers.remote / "new.txt").unlink()
     assert slurm_transfers.upload() == ["new.txt"]
+
+
+@pytest.mark.parametrize(
+    "workflow_type, excluded",
+    [
+        ("snakemake", [".snakemake/incomplete"]),
+        ("yadage", ["_yadage"]),
+        ("serial", []),
+    ],
+)
+def test_slurm_transfers_skip_workflow_engine_state(
+    slurm_transfers, monkeypatch, workflow_type, excluded
+):
+    """Test only the state of the running workflow engine is not transferred."""
+    _mock_workflow_type(monkeypatch, workflow_type)
+    workspace, remote = slurm_transfers.workspace, slurm_transfers.remote
+    directories = [
+        "_yadage",
+        ".snakemake/incomplete",
+        ".snakemake/storage/xrootd",
+        "data/.snakemake",
+    ]
+    for root, name in ((workspace, "local"), (remote, "remote")):
+        for directory in directories:
+            (root / directory).mkdir(parents=True, exist_ok=True)
+            (root / directory / f"{name}.txt").write_text(name)
+
+    uploaded = slurm_transfers.upload()
+    slurm_transfers.download()
+
+    for directory in directories:
+        assert (f"{directory}/local.txt" in uploaded) is (directory not in excluded)
+        assert (workspace / directory / "remote.txt").exists() is (
+            directory not in excluded
+        )
+
+
+def test_slurm_workflow_type_is_looked_up_once(slurm_transfers, monkeypatch):
+    """Test the workflow type is read once, on a connection closed afterwards."""
+    db_engine = _mock_workflow_type(monkeypatch, "snakemake")
+
+    slurm_transfers.upload()
+    slurm_transfers.upload()
+
+    db_engine.connect.assert_called_once_with()
+    db_engine.connect.return_value.__exit__.assert_called_once()
+    assert SlurmJobManagerCERN._engine_state_directory == ".snakemake"
+
+
+def test_slurm_workflow_type_is_read_from_database(
+    session, sample_yadage_workflow_in_db, monkeypatch
+):
+    """Test the workflow type is read without using the session of the request."""
+    from reana_db.database import Session
+
+    monkeypatch.setattr(SlurmJobManagerCERN, "_workflow_type", None)
+    monkeypatch.setattr(SlurmJobManagerCERN, "_engine_state_directory", None)
+    manager = object.__new__(SlurmJobManagerCERN)
+    manager.workflow_uuid = sample_yadage_workflow_in_db.id_
+
+    # The session would keep its connection until the job has been submitted.
+    with mock.patch.object(Session, "query", side_effect=AssertionError):
+        manager._set_engine_state_directory()
+
+    assert SlurmJobManagerCERN._engine_state_directory == "_yadage"
 
 
 def test_slurm_upload_detects_restored_files(slurm_transfers):

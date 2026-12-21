@@ -18,6 +18,9 @@ from stat import S_ISDIR, S_ISLNK, S_ISREG
 from reana_job_controller.errors import ComputingBackendSubmissionError
 from reana_job_controller.job_manager import JobManager
 from reana_commons import workspace as workspace_utils
+from reana_db.database import engine as db_engine
+from reana_db.models import Workflow
+from sqlalchemy import select
 
 from reana_job_controller.utils import (
     SSHClient,
@@ -95,6 +98,15 @@ class SlurmJobManagerCERN(JobManager):
     """Version and digest of each workspace file when it was last transferred."""
     _transfer_lock = threading.Lock()
     """Lock for uploads and downloads, which use the same files."""
+    ENGINE_STATE_DIRECTORIES = {"snakemake": ".snakemake", "yadage": "_yadage"}
+    """Workspace directory where each workflow engine keeps its state.
+
+    Jobs do not need the state, and copies returned by jobs would be outdated.
+    Files of Snakemake storage plugins, such as XRootD, are used by jobs."""
+    _workflow_type = None
+    """Type of the workflow, which all the jobs of this job controller belong to."""
+    _engine_state_directory = None
+    """State directory of the engine running the workflow."""
     SLURM_SIF_CACHE_RELATIVE_PATH = ".reana/sif-cache"
     """SIF image cache directory, relative to the SLURM home path.
 
@@ -169,6 +181,7 @@ class SlurmJobManagerCERN(JobManager):
         self.slurm_connection.exec_command(
             "mkdir -p {}".format(SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH)
         )
+        self._set_engine_state_directory()
         with SlurmJobManagerCERN._transfer_lock:
             sftp = self.slurm_connection.ssh_client.open_sftp()
             try:
@@ -205,6 +218,30 @@ class SlurmJobManagerCERN(JobManager):
                 raise
             sftp.remove(remote_path)
             sftp.symlink(link_target, remote_path)
+
+    def _set_engine_state_directory(self):
+        """Note the state directory of the engine running the workflow."""
+        if SlurmJobManagerCERN._workflow_type is None:
+            # Use a connection of its own, so that the job submission does not keep
+            # one open.
+            with db_engine.connect() as connection:
+                SlurmJobManagerCERN._workflow_type = connection.execute(
+                    select(Workflow.type_).where(Workflow.id_ == self.workflow_uuid)
+                ).scalar_one()
+        SlurmJobManagerCERN._engine_state_directory = self.ENGINE_STATE_DIRECTORIES.get(
+            SlurmJobManagerCERN._workflow_type
+        )
+
+    @classmethod
+    def _is_engine_state(cls, relative_path):
+        """Return whether a workspace path holds state of the workflow engine."""
+        parts = relative_path.split(os.sep)
+        if parts[0] != cls._engine_state_directory:
+            return False
+        if parts[0] == ".snakemake":
+            # Jobs use the local copies of storage files, such as XRootD files.
+            return len(parts) > 1 and parts[1] != "storage"
+        return True
 
     @staticmethod
     def _get_file_version(status):
@@ -257,6 +294,8 @@ class SlurmJobManagerCERN(JobManager):
         def upload(dir_fd, relative_path, entry, is_dir):
             """Upload one workspace entry without following symbolic links."""
             remote_path = os.path.join(remote_root, relative_path)
+            if self._is_engine_state(relative_path):
+                return False
             if is_dir:
                 self._make_remote_directory(sftp, remote_path)
                 return
@@ -462,6 +501,10 @@ class SlurmJobManagerCERN(JobManager):
         dir_items = sftp.listdir_attr(remote_dir)
         for item in dir_items:
             if item.filename in (os.curdir, os.pardir) or os.sep in item.filename:
+                continue
+            if SlurmJobManagerCERN._is_engine_state(
+                os.path.join(relative_dir, item.filename)
+            ):
                 continue
             remote_path = os.path.join(remote_dir, item.filename)
             relative_path = os.path.join(relative_dir, item.filename)

@@ -479,7 +479,8 @@ def walk_workspace(workspace, visit):
     Directories are opened relative to their parent with ``O_NOFOLLOW``.
     ``visit`` gets the descriptor of the directory holding the entry, the
     entry's workspace-relative path, the ``os.DirEntry``, and whether the entry
-    is a directory, which is visited before its content.
+    is a directory, which is visited before its content. ``visit`` can
+    return ``False`` for a directory to skip its content.
     """
     root_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
@@ -497,7 +498,8 @@ def _walk_workspace_directory(dir_fd, relative_dir, visit):
         if not entry.is_dir(follow_symlinks=False):
             visit(dir_fd, relative_path, entry, False)
             continue
-        visit(dir_fd, relative_path, entry, True)
+        if visit(dir_fd, relative_path, entry, True) is False:
+            continue
         try:
             child_fd = os.open(
                 entry.name,
