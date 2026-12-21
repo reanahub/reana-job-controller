@@ -897,6 +897,48 @@ def test_slurm_monitor_checks_other_jobs_after_failed_query(
     assert job_db["job-1"]["deleted"] is False
 
 
+@pytest.mark.parametrize("stopped_during", ["query", "download"])
+@pytest.mark.parametrize("state", ["CANCELLED", "COMPLETED"])
+def test_slurm_monitor_leaves_stopped_jobs_to_shutdown(
+    app, mocked_job_managers, state, stopped_during
+):
+    """Leave the status of a cancelled job to the shutdown that cancelled it."""
+    job = {
+        "backend_job_id": "1",
+        "compute_backend": "slurmcern",
+        "deleted": False,
+        "obj": mock.Mock(),
+        "status": "running",
+    }
+
+    def query(command):
+        job["stopping"] = stopped_during == "query"
+        return f"   JobState={state}"
+
+    def download():
+        job["stopping"] = True
+
+    module = "reana_job_controller.job_monitor"
+    with (
+        mock.patch(f"{module}.threading"),
+        mock.patch(f"{module}.SSHClient") as ssh_client,
+        mock.patch(f"{module}.time.sleep", side_effect=_StopMonitoring),
+        mock.patch(f"{module}.store_job_logs") as store_logs,
+        mock.patch(f"{module}.update_job_status") as update_status,
+    ):
+        ssh_client.return_value.exec_command.side_effect = query
+        monitor = JobMonitorSlurmCERN(app=app)
+        with mock.patch.object(monitor, "job_manager_cls") as job_manager:
+            job_manager.get_outputs.side_effect = download
+            with pytest.raises(_StopMonitoring):
+                monitor.watch_jobs({"job": job})
+
+    ssh_client.return_value.exec_command.assert_called_once()
+    assert job_manager.get_outputs.called is (stopped_during == "download")
+    store_logs.assert_not_called()
+    update_status.assert_not_called()
+
+
 def test_slurm_monitor_handles_job_while_adding_job(
     app, mocked_job_managers, stored_logs, growing_job_db
 ):

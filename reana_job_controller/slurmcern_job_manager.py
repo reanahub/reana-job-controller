@@ -13,6 +13,7 @@ import os
 import shlex
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 
+from reana_job_controller.errors import ComputingBackendSubmissionError
 from reana_job_controller.job_manager import JobManager
 from reana_commons import workspace as workspace_utils
 
@@ -435,6 +436,21 @@ class SlurmJobManagerCERN(JobManager):
                 "Not downloading %s, a link where the workspace has a directory.",
                 relative_path,
             )
+
+    @staticmethod
+    def stop(backend_job_id):
+        """Stop Slurm job execution.
+
+        Jobs that have already ended are not an error for ``scancel``.
+
+        :param backend_job_id: ID of the job in the backend.
+        """
+        try:
+            _get_slurm_connection().exec_command(
+                f"scancel {shlex.quote(str(backend_job_id))}"
+            )
+        except Exception as error:
+            raise ComputingBackendSubmissionError(str(error).strip()) from error
 
     @classmethod
     def get_logs(cls, backend_job_id, **kwargs):

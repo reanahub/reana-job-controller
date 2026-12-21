@@ -578,6 +578,9 @@ class JobMonitorSlurmCERN(JobMonitor):
         """Publish the final status of a job if it has ended or is lost."""
         state = self._get_job_state(slurm_connection, slurm_job_id)
         job_dict = job_db[job_id]
+        if job_dict.get("stopping"):
+            # REANA itself is stopping the job and takes care of its status.
+            return
         if state is None:
             job_dict["missing_checks"] = job_dict.get("missing_checks", 0) + 1
             logging.warning(
@@ -602,6 +605,9 @@ class JobMonitorSlurmCERN(JobMonitor):
     def _finish_job(self, job_dict, job_id, slurm_job_id, status, message=""):
         """Store the outputs, status and logs of a job that has ended."""
         self.job_manager_cls.get_outputs()
+        if job_dict.get("stopping"):
+            # The workflow was stopped during the download.
+            return
         update_job_status(job_id, status)
         job_dict["deleted"] = True
         logs = self.job_manager_cls.get_logs(
