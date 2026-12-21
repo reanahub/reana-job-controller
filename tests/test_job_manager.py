@@ -196,6 +196,34 @@ def test_slurm_container_image_uses_shared_cache_path():
     )
 
 
+@pytest.mark.parametrize(
+    "job_request, expected_time",
+    [
+        ({"slurm_time": "2:00:00"}, "2:00:00"),
+        ({"slurm_time": "0"}, "0"),
+        ({"slurm_time": ""}, "45"),
+        ({}, "45"),
+    ],
+)
+def test_slurm_job_uses_requested_time(job_request, expected_time, monkeypatch):
+    """Test Slurm jobs use the requested time, or the default of the site."""
+    monkeypatch.setattr(
+        "reana_job_controller.slurmcern_job_manager.SLURM_JOB_TIMELIMIT", "45"
+    )
+    job_manager = SlurmJobManagerCERN(
+        docker_img="docker.io/reanahub/reana-env-root6:6.18.04",
+        cmd="root --version",
+        **job_request,
+    )
+    job_manager.slurm_connection = mock.MagicMock()
+    job_manager.slurm_home_path = "/slurmhome/johndoe"
+
+    job_manager._dump_job_submission_file()
+
+    submission = job_manager.slurm_connection.exec_command.call_args.args[0]
+    assert f"#SBATCH --time {expected_time} \n" in submission
+
+
 def test_slurm_image_cache_names_do_not_clash():
     """Test that ambiguous image references map to distinct cache entries."""
     stems = set()

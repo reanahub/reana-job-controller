@@ -37,6 +37,10 @@ except ImportError:
 
 _POSITIVE_INTEGER_RE = re.compile(r"^[1-9]\d*$")
 
+# "minutes", "minutes:seconds", "hours:minutes:seconds", "days-hours",
+# "days-hours:minutes" or "days-hours:minutes:seconds"
+_SLURM_TIME_RE = re.compile(r"([0-9]+-)?[0-9]+(:[0-9]+){0,2}")
+
 HTCONDOR_QUANTITY_RE = re.compile(
     r"^(?P<value>[1-9]\d*)\s*(?P<unit>K|KB|M|MB|G|GB|T|TB)?$",
     re.IGNORECASE,
@@ -128,6 +132,17 @@ def _validate_htcondor_quantity_string(field_name, default_unit):
     return _validate
 
 
+def _validate_slurm_time(value):
+    """Validate that the value has one of the time formats of Slurm."""
+    if value in (None, ""):
+        return
+    if not _SLURM_TIME_RE.fullmatch(value):
+        raise ValidationError(
+            "slurm_time must be a number of minutes or a Slurm time such as "
+            f"'2:00:00' or '1-12', got {value!r}."
+        )
+
+
 def _validate_classad_expression(value):
     """Validate that the value can be parsed as an HTCondor ClassAd expression.
 
@@ -209,7 +224,7 @@ class JobRequest(Schema):
         validate=_validate_classad_expression,
     )
     slurm_partition = fields.Str(required=False)
-    slurm_time = fields.Str(required=False)
+    slurm_time = fields.Str(required=False, validate=_validate_slurm_time)
     c4p_cpu_cores = fields.Str(required=False)
     c4p_memory_limit = fields.Str(required=False)
     c4p_additional_requirements = fields.Str(required=False)

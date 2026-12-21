@@ -99,6 +99,26 @@ def test_htcondor_field_absence_is_allowed(field):
     JobRequest().load(payload)
 
 
+@pytest.mark.parametrize(
+    "value", ["", "0", "90", "90:30", "2:00:00", "1-12", "1-12:30", "1-12:30:15"]
+)
+def test_slurm_time_accepts_valid(value):
+    """All time formats of Slurm are accepted for slurm_time."""
+    loaded = JobRequest().load(dict(BASE_JOB_REQUEST, slurm_time=value))
+    assert loaded["slurm_time"] == value
+
+
+@pytest.mark.parametrize(
+    "bad_value", ["2h", "-5", "1.5", "1:2:3:4", "1-", "1-2-3", "60\n", " 60", "abc"]
+)
+def test_slurm_time_rejects_invalid(bad_value):
+    """Values which are not a Slurm time are rejected for slurm_time."""
+    payload = dict(BASE_JOB_REQUEST, slurm_time=bad_value)
+    with pytest.raises(ValidationError) as exc:
+        JobRequest().load(payload)
+    assert "slurm_time" in exc.value.messages
+
+
 def test_htcondor_requirements_accepts_valid_classad_expression():
     """A valid ClassAd expression passes the htcondor_requirements validator."""
     pytest.importorskip("classad2")
