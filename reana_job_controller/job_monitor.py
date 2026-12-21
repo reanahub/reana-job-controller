@@ -258,16 +258,18 @@ class JobMonitorKubernetes(JobMonitor):
                         backend_job_id = self.get_backend_job_id(job_pod)
                         reana_job_id = self.get_reana_job_id(backend_job_id)
 
-                        logs = self.job_manager_cls.get_logs(
-                            backend_job_id, job_pod=job_pod
-                        )
-
                         if job_status == JobStatus.failed.name:
                             self.log_disruption(
                                 event["object"].status.conditions, backend_job_id
                             )
 
-                        store_job_logs(reana_job_id, logs)
+                        # Do not keep the logs in a variable of this endless loop.
+                        store_job_logs(
+                            reana_job_id,
+                            self.job_manager_cls.get_logs(
+                                backend_job_id, job_pod=job_pod
+                            ),
+                        )
                         update_job_status(reana_job_id, job_status)
 
                         if JobStatus.should_cleanup_job(job_status):
@@ -536,20 +538,24 @@ class JobMonitorSlurmCERN(JobMonitor):
                         self.job_manager_cls.get_outputs()
                         update_job_status(job_id, "finished")
                         job_db[job_id]["deleted"] = True
-                        logs = self.job_manager_cls.get_logs(
-                            backend_job_id=slurm_job_id,
-                            workspace=job_db[job_id]["obj"].workflow_workspace,
+                        store_job_logs(
+                            job_id,
+                            self.job_manager_cls.get_logs(
+                                backend_job_id=slurm_job_id,
+                                workspace=job_db[job_id]["obj"].workflow_workspace,
+                            ),
                         )
-                        store_job_logs(job_id, logs)
                     if slurm_job_status in slurmJobStatus["failed"]:
                         self.job_manager_cls.get_outputs()
                         update_job_status(job_id, "failed")
                         job_db[job_id]["deleted"] = True
-                        logs = self.job_manager_cls.get_logs(
-                            backend_job_id=slurm_job_id,
-                            workspace=job_db[job_id]["obj"].workflow_workspace,
+                        store_job_logs(
+                            job_id,
+                            self.job_manager_cls.get_logs(
+                                backend_job_id=slurm_job_id,
+                                workspace=job_db[job_id]["obj"].workflow_workspace,
+                            ),
                         )
-                        store_job_logs(job_id, logs)
             except Exception as e:
                 logging.error("Unexpected error: {}".format(e), exc_info=True)
                 time.sleep(120)

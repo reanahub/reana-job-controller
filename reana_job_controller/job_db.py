@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 #
 # This file is part of REANA.
-# Copyright (C) 2018, 2019, 2020, 2021, 2024 CERN.
+# Copyright (C) 2018, 2019, 2020, 2021, 2024, 2026 CERN.
 #
 # REANA is free software; you can redistribute it and/or modify it
 # under the terms of the MIT License; see LICENSE file for more details.
@@ -111,11 +111,16 @@ def retrieve_job_logs(job_id):
     :param job_id: UUID which identifies the job.
     :returns: Job's logs.
     """
-    return JOB_DB[job_id].get("log")
+    unsaved_logs = JOB_DB[job_id].get("log")
+    if unsaved_logs is not None:
+        return unsaved_logs
+    return Session.query(Job.logs).filter_by(id_=job_id).scalar()
 
 
 def store_job_logs(job_id, logs):
-    """Store job logs.
+    """Store job logs in the database.
+
+    The logs are kept in memory until they are saved.
 
     :param job_id: Internal REANA job ID.
     :param logs: Job logs.
@@ -125,10 +130,19 @@ def store_job_logs(job_id, logs):
     logging.info(f"Storing job logs: {job_id}")
     JOB_DB[job_id]["log"] = logs
     try:
-        Session.query(Job).filter_by(id_=job_id).update(dict(logs=logs))
+        # SQLAlchemy would keep the logs in its cache of compiled statements.
+        saved = (
+            Session.query(Job)
+            .filter_by(id_=job_id)
+            .execution_options(compiled_cache=None)
+            .update(dict(logs=logs))
+        )
         Session.commit()
     except Exception as e:
         logging.exception(f"Exception while saving logs: {e}")
+        return
+    if saved:
+        JOB_DB[job_id].pop("log", None)
 
 
 def update_job_status(job_id, status):

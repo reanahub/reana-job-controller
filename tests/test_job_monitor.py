@@ -9,6 +9,7 @@
 """REANA-Job-Controller Job Monitor tests."""
 
 import uuid
+import weakref
 
 import mock
 import pytest
@@ -434,3 +435,99 @@ def test_log_disruption_evicted(conditions, is_call_expected, expected_message):
             log_mock.assert_called_with(expected_message)
         else:
             log_mock.assert_not_called()
+
+
+class _Logs(str):
+    """Job logs that support weak references."""
+
+
+class _StopMonitoring(BaseException):
+    """Leave the endless loop of a job monitor, which catches exceptions."""
+
+
+@pytest.fixture
+def stored_logs():
+    """Collect weak references to the logs that the job monitors store."""
+    logs_references = []
+    with (
+        mock.patch("reana_job_controller.job_monitor.threading"),
+        mock.patch(
+            "reana_job_controller.job_monitor.store_job_logs",
+            new=lambda job_id, logs: logs_references.append(weakref.ref(logs)),
+        ),
+        mock.patch("reana_job_controller.job_monitor.update_job_status"),
+        mock.patch(
+            "reana_job_controller.job_monitor.logging.error",
+            side_effect=_StopMonitoring,
+        ),
+    ):
+        yield logs_references
+
+
+def test_kubernetes_monitor_releases_stored_logs(app, mocked_job_managers, stored_logs):
+    """Do not keep the logs of the last job while waiting for the next one."""
+    logs_while_waiting = []
+
+    def stream(*args, **kwargs):
+        yield {"type": "MODIFIED", "object": mock.MagicMock()}
+        logs_while_waiting.extend(logs() for logs in stored_logs)
+        raise _StopMonitoring
+
+    with (
+        mock.patch("reana_job_controller.job_monitor.watch.Watch") as watch,
+        mock.patch(
+            "reana_job_controller.job_monitor.current_k8s_corev1_api_client",
+            mock.Mock(),
+        ),
+    ):
+        watch.return_value.stream = stream
+        monitor = JobMonitorKubernetes(app=app)
+        with mock.patch.multiple(
+            monitor,
+            job_manager_cls=mock.Mock(get_logs=lambda *a, **kw: _Logs("job logs")),
+            should_process_job=mock.Mock(return_value=True),
+            get_job_status=mock.Mock(return_value="finished"),
+            get_backend_job_id=mock.Mock(return_value="backend-job-id"),
+            get_reana_job_id=mock.Mock(return_value="reana-job-id"),
+            clean_job=mock.Mock(),
+        ):
+            with pytest.raises(_StopMonitoring):
+                monitor.watch_jobs({}, app)
+
+    assert logs_while_waiting == [None]
+
+
+@pytest.mark.parametrize("slurm_status", ["COMPLETED", "FAILED"])
+def test_slurm_monitor_releases_stored_logs(
+    app, mocked_job_managers, stored_logs, slurm_status
+):
+    """Do not keep the logs of the last job while waiting for the next one."""
+    logs_while_waiting = []
+
+    def query_job_status():
+        yield slurm_status
+        logs_while_waiting.extend(logs() for logs in stored_logs)
+        raise _StopMonitoring
+
+    job_db = {
+        f"reana-job-{number}": {
+            "backend_job_id": number,
+            "compute_backend": "slurmcern",
+            "deleted": False,
+            "obj": mock.Mock(),
+            "status": "running",
+        }
+        for number in range(2)
+    }
+    with mock.patch("reana_job_controller.job_monitor.SSHClient") as ssh_client:
+        ssh_client.return_value.exec_command.side_effect = query_job_status()
+        monitor = JobMonitorSlurmCERN(app=app)
+        with mock.patch.object(
+            monitor,
+            "job_manager_cls",
+            mock.Mock(get_logs=lambda *a, **kw: _Logs("job logs")),
+        ):
+            with pytest.raises(_StopMonitoring):
+                monitor.watch_jobs(job_db)
+
+    assert logs_while_waiting == [None]
