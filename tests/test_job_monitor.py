@@ -16,6 +16,7 @@ import pytest
 from kubernetes.client.models import V1PodCondition
 
 from reana_job_controller.job_monitor import (
+    JobMonitorCompute4PUNCH,
     JobMonitorHTCondorCERN,
     JobMonitorKubernetes,
     JobMonitorSlurmCERN,
@@ -531,3 +532,76 @@ def test_slurm_monitor_releases_stored_logs(
                 monitor.watch_jobs(job_db)
 
     assert logs_while_waiting == [None]
+
+
+def test_kubernetes_monitor_finds_job_while_adding_job(
+    app, mocked_job_managers, growing_job_db
+):
+    """Find the REANA job of a pod while another job is being added."""
+    with mock.patch("reana_job_controller.job_monitor.threading"):
+        monitor = JobMonitorKubernetes(app=app)
+    with mock.patch.object(monitor, "job_db", growing_job_db("kubernetes")) as job_db:
+        assert monitor.get_reana_job_id("1") == "first-job"
+    assert "added-job" in job_db
+
+
+def test_htcondor_monitor_handles_job_while_adding_job(
+    mocked_job_managers, growing_job_db
+):
+    """Handle only the jobs that HTCondor was asked about."""
+    job_db = growing_job_db("htcondorcern")
+    app = mock.MagicMock()
+    app.htcondor_executor.submit.return_value.result.return_value = [
+        {"ClusterId": "1", "JobStatus": 5, "HoldReasonCode": 1}
+    ]
+    with (
+        mock.patch("reana_job_controller.job_monitor.threading"),
+        mock.patch("reana_job_controller.job_monitor.store_job_logs"),
+        mock.patch("reana_job_controller.job_monitor.update_job_status") as update,
+    ):
+        monitor = JobMonitorHTCondorCERN(app=app)
+        with mock.patch.object(monitor, "job_manager_cls"):
+            _watch_one_htcondor_iteration(monitor, job_db, app)
+
+    update.assert_called_once_with("first-job", "failed")
+    app.htcondor_executor.submit.assert_called_once_with(mock.ANY, app, ["1"])
+    assert "added-job" in job_db
+
+
+def test_slurm_monitor_handles_job_while_adding_job(
+    app, mocked_job_managers, stored_logs, growing_job_db
+):
+    """Handle the added job in the next iteration of the monitor."""
+    job_db = growing_job_db("slurmcern")
+    with mock.patch("reana_job_controller.job_monitor.SSHClient") as ssh_client:
+        exec_command = ssh_client.return_value.exec_command
+        exec_command.side_effect = ["COMPLETED", _StopMonitoring]
+        monitor = JobMonitorSlurmCERN(app=app)
+        with mock.patch.object(
+            monitor,
+            "job_manager_cls",
+            mock.Mock(get_logs=lambda *a, **kw: _Logs("job logs")),
+        ):
+            with pytest.raises(_StopMonitoring):
+                monitor.watch_jobs(job_db)
+
+    assert job_db["first-job"]["deleted"] is True
+    assert ["job 2 " in str(call) for call in exec_command.mock_calls] == [False, True]
+
+
+def test_compute4punch_monitor_handles_job_while_adding_job(growing_job_db):
+    """Ask Compute4PUNCH about the current jobs while another one is being added."""
+    job_db = growing_job_db("compute4punch")
+    module = "reana_job_controller.job_monitor"
+    monitor_class = JobMonitorCompute4PUNCH.__closure__[0].cell_contents
+    with (
+        mock.patch(f"{module}.SSHClient"),
+        mock.patch(f"{module}.motley_cue_auth_strategy_factory"),
+        mock.patch(f"{module}.query_c4p_jobs") as query_jobs,
+        mock.patch(f"{module}.time.sleep", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        monitor_class.watch_jobs(mock.Mock(), job_db)
+
+    query_jobs.assert_called_once_with("1", ssh_client=mock.ANY)
+    assert "added-job" in job_db

@@ -18,7 +18,12 @@ from mock import patch
 from reana_db.models import Job, JobStatus
 from sqlalchemy import text
 
-from reana_job_controller.job_db import JOB_DB, store_job_logs, update_job_status
+from reana_job_controller.job_db import (
+    JOB_DB,
+    retrieve_all_jobs,
+    store_job_logs,
+    update_job_status,
+)
 
 
 @pytest.fixture
@@ -137,3 +142,19 @@ def test_saving_recovers_from_lost_database_connection(session, running_job, sav
 
     job = session.get(Job, running_job)
     assert (job.logs, job.status) == ("job output", JobStatus.finished)
+
+
+def test_retrieving_all_jobs_while_adding_job(growing_job_db):
+    """List all jobs while another one is being added."""
+    job_db = growing_job_db(
+        "kubernetes",
+        docker_img="image",
+        job_id="first-job",
+        max_restart_count=0,
+        restart_count=0,
+    )
+    with patch("reana_job_controller.job_db.JOB_DB", job_db):
+        jobs = retrieve_all_jobs()
+
+    assert [list(job) for job in jobs] == [["first-job"]]
+    assert "added-job" in job_db

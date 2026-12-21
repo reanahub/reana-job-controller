@@ -45,6 +45,33 @@ def current_workflow(monkeypatch):
 
 
 @pytest.fixture()
+def growing_job_db():
+    """Return a factory of job databases to which a job is added while reading."""
+
+    class Job(dict):
+        """Job that is followed by another one as soon as it is read."""
+
+        def __getitem__(self, key):
+            job_db.setdefault("added-job", dict(self, backend_job_id="2"))
+            return super().__getitem__(key)
+
+    job_db = {}
+
+    def create_job_db(compute_backend, **job):
+        job_db["first-job"] = Job(
+            backend_job_id="1",
+            compute_backend=compute_backend,
+            deleted=False,
+            obj=MagicMock(),
+            status="running",
+            **job,
+        )
+        return job_db
+
+    return create_job_db
+
+
+@pytest.fixture()
 def job_spec():
     """Job spec dict."""
     job_spec = {

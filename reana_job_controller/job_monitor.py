@@ -93,7 +93,8 @@ class JobMonitorKubernetes(JobMonitor):
         """
         remaining_jobs = dict()
         statuses_to_skip = statuses_to_skip or []
-        for job_id, job_dict in self.job_db.items():
+        # Jobs can be added at the same time, so go through a copy.
+        for job_id, job_dict in self.job_db.copy().items():
             is_remaining = (
                 not self.job_db[job_id]["deleted"]
                 and self.job_db[job_id]["compute_backend"] == compute_backend
@@ -398,9 +399,12 @@ class JobMonitorHTCondorCERN(JobMonitor):
         while True:
             try:
                 logging.info("Starting a new stream request to watch Condor Jobs")
+                # Jobs can be added at the same time, so go through a copy. Use the
+                # same one below, as HTCondor is asked only about these jobs.
+                current_jobs = job_db.copy().items()
                 backend_job_ids = [
                     job_dict["backend_job_id"]
-                    for id, job_dict in job_db.items()
+                    for id, job_dict in current_jobs
                     if not job_db[id]["deleted"]
                     and job_db[id]["compute_backend"] == "htcondorcern"
                 ]
@@ -408,7 +412,7 @@ class JobMonitorHTCondorCERN(JobMonitor):
                     query_condor_jobs, app, backend_job_ids
                 )
                 condor_jobs = future_condor_jobs.result()
-                for job_id, job_dict in job_db.items():
+                for job_id, job_dict in current_jobs:
                     if (
                         job_db[job_id]["deleted"]
                         or job_db[job_id]["compute_backend"] != "htcondorcern"
@@ -519,7 +523,8 @@ class JobMonitorSlurmCERN(JobMonitor):
             logging.debug("Starting a new stream request to watch Jobs")
             try:
                 slurm_jobs = {}
-                for id, job_dict in job_db.items():
+                # Jobs can be added at the same time, so go through a copy.
+                for id, job_dict in job_db.copy().items():
                     if (
                         not job_db[id]["deleted"]
                         and job_db[id]["compute_backend"] == "slurmcern"
@@ -593,9 +598,10 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                 "Starting a new stream request to watch Jobs on Compute4PUNCH"
             )
             try:
+                # Jobs can be added at the same time, so go through a copy.
                 c4p_job_mapping = {
                     job_dict["backend_job_id"]: reana_job_id
-                    for reana_job_id, job_dict in job_db.items()
+                    for reana_job_id, job_dict in job_db.copy().items()
                     if filter_jobs_to_watch(
                         reana_job_id, job_db, compute_backend="compute4punch"
                     )

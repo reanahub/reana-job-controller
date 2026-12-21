@@ -58,8 +58,8 @@ def retrieve_all_jobs():
     :return: A list with all current job objects.
     """
     job_list = []
-    for job_id in JOB_DB:
-        job = JOB_DB[job_id]
+    # Jobs can be added at the same time, so go through a copy.
+    for job_id, job in JOB_DB.copy().items():
         job_list.append(
             {
                 job_id: {
