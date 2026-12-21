@@ -140,6 +140,7 @@ def store_job_logs(job_id, logs):
         Session.commit()
     except Exception as e:
         logging.exception(f"Exception while saving logs: {e}")
+        Session.rollback()
         return
     if saved:
         JOB_DB[job_id].pop("log", None)
@@ -161,3 +162,4 @@ def update_job_status(job_id, status):
         Session.commit()
     except Exception as e:
         logging.exception(f"Exception while updating status: {e}")
+        Session.rollback()

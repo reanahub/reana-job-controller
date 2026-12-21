@@ -16,8 +16,9 @@ import pytest
 from flask import url_for
 from mock import patch
 from reana_db.models import Job, JobStatus
+from sqlalchemy import text
 
-from reana_job_controller.job_db import JOB_DB, store_job_logs
+from reana_job_controller.job_db import JOB_DB, store_job_logs, update_job_status
 
 
 @pytest.fixture
@@ -112,3 +113,27 @@ def test_logs_of_job_missing_from_database_stay_in_memory(app, running_job, sess
 
     assert JOB_DB[running_job]["log"] == "job output"
     assert get_logs(app, running_job) == "job output"
+
+
+@pytest.mark.parametrize(
+    "save",
+    [
+        lambda job: store_job_logs(job, "lost"),
+        lambda job: update_job_status(job, "running"),
+    ],
+    ids=["logs", "status"],
+)
+def test_saving_recovers_from_lost_database_connection(session, running_job, save):
+    """Save later logs and statuses after losing the database connection."""
+    backend_pid = session.execute(text("SELECT pg_backend_pid()")).scalar()
+    with session.get_bind().connect() as other_connection:
+        assert other_connection.execute(
+            text("SELECT pg_terminate_backend(:pid, 5000)"), {"pid": backend_pid}
+        ).scalar()
+
+    save(running_job)
+    store_job_logs(running_job, "job output")
+    update_job_status(running_job, "finished")
+
+    job = session.get(Job, running_job)
+    assert (job.logs, job.status) == ("job output", JobStatus.finished)
