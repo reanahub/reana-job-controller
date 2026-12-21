@@ -244,8 +244,10 @@ class SlurmJobManagerCERN(JobManager):
         self._dump_job_file()
         self._dump_job_submission_file()
         stdout = self.slurm_connection.exec_command(
-            "cd {} && sbatch --parsable {}".format(
-                SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH, self.job_description_file
+            "cd {} && sbatch --parsable --job-name={} {}".format(
+                SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
+                shlex.quote(self.job_name or ""),
+                self.job_description_file,
             )
         )
         backend_job_id = stdout.rstrip()
@@ -317,7 +319,6 @@ class SlurmJobManagerCERN(JobManager):
         """Dump job submission file to the Slurm submit node."""
         job_template = (
             "#!/bin/bash \n"
-            "#SBATCH --job-name={job_name} \n"
             "#SBATCH --output=reana_job.%j.out \n"
             "#SBATCH --error=reana_job.%j.err \n"
             "#SBATCH --partition {partition} \n"
@@ -327,7 +328,6 @@ class SlurmJobManagerCERN(JobManager):
         ).format(
             partition=self.partition,
             time=self.timelimit,
-            job_name=self.job_name,
             command=self._wrap_singularity_cmd(),
         )
         self.slurm_connection.exec_command(

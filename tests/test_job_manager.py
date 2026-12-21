@@ -11,6 +11,7 @@
 import base64
 import json
 import os
+import shlex
 import uuid
 from types import SimpleNamespace
 
@@ -222,6 +223,45 @@ def test_slurm_job_uses_requested_time(job_request, expected_time, monkeypatch):
 
     submission = job_manager.slurm_connection.exec_command.call_args.args[0]
     assert f"#SBATCH --time {expected_time} \n" in submission
+
+
+@pytest.fixture
+def submit_slurm_job(monkeypatch):
+    """Submit Slurm jobs, returning the shell commands run on the head node."""
+    connection = mock.MagicMock()
+    connection.exec_command.return_value = "42\n"
+    module = "reana_job_controller.slurmcern_job_manager."
+    monkeypatch.setattr(module + "_get_slurm_connection", lambda: connection)
+    monkeypatch.setattr(module + "initialize_krb5_token", mock.Mock())
+    monkeypatch.setattr(SlurmJobManagerCERN, "_transfer_inputs", mock.Mock())
+    monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_WORKSAPCE_PATH", "/slurm/ws")
+    monkeypatch.setattr(SlurmJobManagerCERN, "REANA_WORKSPACE_PATH", "/reana/ws")
+    monkeypatch.setattr(SlurmJobManagerCERN, "create_job_in_db", mock.Mock())
+    monkeypatch.setattr(SlurmJobManagerCERN, "cache_job", mock.Mock())
+
+    def submit(cmd="true", job_name="fit"):
+        connection.exec_command.reset_mock()
+        manager = SlurmJobManagerCERN(
+            docker_img="/cvmfs/image.sif", cmd=cmd, job_name=job_name
+        )
+        assert manager.execute() == "42"
+        return connection.exec_command.call_args_list
+
+    return submit
+
+
+@pytest.mark.parametrize(
+    "job_name",
+    ["fit", "process (sample=A, fileno=22)", 'it\'s $HOME `id` "x" #1', "", None],
+)
+def test_slurm_job_name_is_one_option(submit_slurm_job, job_name):
+    """Test Slurm accepts job names with spaces, as of Snakemake wildcards."""
+    calls = submit_slurm_job(job_name=job_name)
+
+    sbatch_arguments = shlex.split(calls[-1].args[0].split(" && ")[1])
+    assert sbatch_arguments[:2] == ["sbatch", "--parsable"]
+    assert sbatch_arguments[2] == "--job-name=" + (job_name or "")
+    assert not any("#SBATCH --job-name" in str(call) for call in calls)
 
 
 def test_slurm_image_cache_names_do_not_clash():
