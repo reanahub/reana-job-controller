@@ -9,6 +9,7 @@
 """Job monitoring wrapper."""
 
 import logging
+import re
 import threading
 import time
 import traceback
@@ -29,6 +30,7 @@ from reana_job_controller.config import (
     SLURM_HEADNODE_HOST_KEYS,
     SLURM_HEADNODE_HOSTNAME,
     SLURM_HEADNODE_PORT,
+    SLURM_MAX_MISSING_CHECKS,
     SLURM_POLL_INTERVAL,
     SLURM_SSH_TIMEOUT,
     SLURM_SSH_BANNER_TIMEOUT,
@@ -541,6 +543,75 @@ class JobMonitorSlurmCERN(JobMonitor):
         self.job_manager_cls = COMPUTE_BACKENDS["slurmcern"]()
         super(__class__, self).__init__(thread_name="slurm_job_monitor")
 
+    @staticmethod
+    def _get_job_state(slurm_connection, slurm_job_id):
+        """Return the state of a job, or ``None`` if Slurm has lost it.
+
+        Slurm forgets finished jobs after a while. Their final state is then
+        available only in the accounting, which some clusters do not have.
+        """
+        try:
+            job = slurm_connection.exec_command(f"scontrol show job {slurm_job_id}")
+        except Exception as error:
+            if "Invalid job id specified" not in str(error):
+                raise
+        else:
+            state = re.search(r"^\s*JobState=(\w+)", job, re.MULTILINE)
+            if not state:
+                raise ValueError(f"unexpected answer from Slurm: {job!r}")
+            return state.group(1)
+        try:
+            # The state can have details, such as "CANCELLED by 1000".
+            states = slurm_connection.exec_command(
+                f"sacct -j {slurm_job_id} -X -n -P -o State"
+            ).split()
+        except Exception as error:
+            if "Slurm accounting storage is disabled" not in str(error):
+                raise
+            return None
+        # A job that has not ended according to the accounting is lost too.
+        final_states = set(slurmJobStatus["finished"] + slurmJobStatus["failed"])
+        final_states -= {"SUSPENDED", "STOPPED"}
+        return states[0] if states and states[0] in final_states else None
+
+    def _check_job(self, job_db, job_id, slurm_job_id, slurm_connection):
+        """Publish the final status of a job if it has ended or is lost."""
+        state = self._get_job_state(slurm_connection, slurm_job_id)
+        job_dict = job_db[job_id]
+        if state is None:
+            job_dict["missing_checks"] = job_dict.get("missing_checks", 0) + 1
+            logging.warning(
+                "Slurm job %s is unknown to Slurm (check %s of %s).",
+                slurm_job_id,
+                job_dict["missing_checks"],
+                SLURM_MAX_MISSING_CHECKS,
+            )
+            if job_dict["missing_checks"] >= SLURM_MAX_MISSING_CHECKS:
+                message = (
+                    f"Slurm job {slurm_job_id} was lost, as Slurm does not know it "
+                    "any more."
+                )
+                self._finish_job(job_dict, job_id, slurm_job_id, "failed", message)
+            return
+
+        job_dict["missing_checks"] = 0
+        for status in ("finished", "failed"):
+            if state in slurmJobStatus[status]:
+                self._finish_job(job_dict, job_id, slurm_job_id, status)
+
+    def _finish_job(self, job_dict, job_id, slurm_job_id, status, message=""):
+        """Store the outputs, status and logs of a job that has ended."""
+        self.job_manager_cls.get_outputs()
+        update_job_status(job_id, status)
+        job_dict["deleted"] = True
+        logs = self.job_manager_cls.get_logs(
+            backend_job_id=slurm_job_id,
+            workspace=job_dict["obj"].workflow_workspace,
+        )
+        if message:
+            logs = f"{logs}\n{message}" if logs else message
+        store_job_logs(job_id, logs)
+
     def watch_jobs(self, job_db, app=None):
         """Use SSH connection to slurm submitnode to monitor jobs.
 
@@ -569,32 +640,13 @@ class JobMonitorSlurmCERN(JobMonitor):
                         and not job_db[id]["status"] in statuses_to_skip
                     ):
                         slurm_jobs[job_dict["backend_job_id"]] = id
-                for slurm_job_id, job_dict in slurm_jobs.items():
-                    slurm_job_status = slurm_connection.exec_command(
-                        f"scontrol show job {slurm_job_id} -o | tr ' ' '\n' | grep JobState | cut -f2 -d '='"
-                    ).rstrip()
-                    job_id = slurm_jobs[slurm_job_id]
-                    if slurm_job_status in slurmJobStatus["finished"]:
-                        self.job_manager_cls.get_outputs()
-                        update_job_status(job_id, "finished")
-                        job_db[job_id]["deleted"] = True
-                        store_job_logs(
-                            job_id,
-                            self.job_manager_cls.get_logs(
-                                backend_job_id=slurm_job_id,
-                                workspace=job_db[job_id]["obj"].workflow_workspace,
-                            ),
-                        )
-                    if slurm_job_status in slurmJobStatus["failed"]:
-                        self.job_manager_cls.get_outputs()
-                        update_job_status(job_id, "failed")
-                        job_db[job_id]["deleted"] = True
-                        store_job_logs(
-                            job_id,
-                            self.job_manager_cls.get_logs(
-                                backend_job_id=slurm_job_id,
-                                workspace=job_db[job_id]["obj"].workflow_workspace,
-                            ),
+                for slurm_job_id, job_id in slurm_jobs.items():
+                    try:
+                        self._check_job(job_db, job_id, slurm_job_id, slurm_connection)
+                    except Exception as error:
+                        logging.error(
+                            f"Could not check Slurm job {slurm_job_id}: {error}",
+                            exc_info=True,
                         )
             except Exception as e:
                 logging.error("Unexpected error: {}".format(e), exc_info=True)
