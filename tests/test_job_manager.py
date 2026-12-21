@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import shlex
+import subprocess
 import uuid
 from types import SimpleNamespace
 
@@ -216,13 +217,9 @@ def test_slurm_job_uses_requested_time(job_request, expected_time, monkeypatch):
         cmd="root --version",
         **job_request,
     )
-    job_manager.slurm_connection = mock.MagicMock()
     job_manager.slurm_home_path = "/slurmhome/johndoe"
 
-    job_manager._dump_job_submission_file()
-
-    submission = job_manager.slurm_connection.exec_command.call_args.args[0]
-    assert f"#SBATCH --time {expected_time} \n" in submission
+    assert f"#SBATCH --time {expected_time} \n" in job_manager._get_job_script()
 
 
 @pytest.fixture
@@ -262,6 +259,31 @@ def test_slurm_job_name_is_one_option(submit_slurm_job, job_name):
     assert sbatch_arguments[:2] == ["sbatch", "--parsable"]
     assert sbatch_arguments[2] == "--job-name=" + (job_name or "")
     assert not any("#SBATCH --job-name" in str(call) for call in calls)
+
+
+def test_slurm_jobs_do_not_share_their_commands(submit_slurm_job, tmp_path):
+    """Test queued Slurm jobs run their own commands, not those of later jobs."""
+    for name, script in (("srun", 'exec "$@"'), ("singularity", 'shift 4; exec "$@"')):
+        program = tmp_path / name
+        program.write_text(f"#!/bin/bash\n{script}\n")
+        program.chmod(0o755)
+    submissions = [
+        submit_slurm_job(cmd=f'echo "it\'s job" $((40 + {number})); exit {number}')
+        for number in (1, 2)
+    ]
+
+    for number, calls in enumerate(submissions, start=1):
+        # The script is only sent to Slurm, and not stored in the workspace.
+        (call,) = calls
+        assert call.args[0] == "cd /slurm/ws && sbatch --parsable --job-name=fit"
+        job = subprocess.run(
+            ["bash"],
+            input=call.kwargs["stdin_data"],
+            env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert (job.stdout, job.returncode) == (f"it's job {40 + number}\n", number)
 
 
 def test_slurm_image_cache_names_do_not_clash():

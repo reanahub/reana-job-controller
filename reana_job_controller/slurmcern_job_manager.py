@@ -125,8 +125,6 @@ class SlurmJobManagerCERN(JobManager):
         self.workflow_workspace = workflow_workspace
         self.cvmfs_mounts = cvmfs_mounts
         self.shared_file_system = shared_file_system
-        self.job_file = "job.sh"
-        self.job_description_file = "job_description.sh"
         self.partition = slurm_partition
         self.timelimit = slurm_time or SLURM_JOB_TIMELIMIT
         self.img_type_docker = self._is_img_type_docker()
@@ -241,14 +239,14 @@ class SlurmJobManagerCERN(JobManager):
         self.slurm_connection = _get_slurm_connection()
         self._transfer_inputs()
         self._pull_image()
-        self._dump_job_file()
-        self._dump_job_submission_file()
+        # The workspace is shared by all the jobs of a workflow, so the job script
+        # is passed directly to Slurm, which keeps its own copy for each job.
         stdout = self.slurm_connection.exec_command(
-            "cd {} && sbatch --parsable --job-name={} {}".format(
+            "cd {} && sbatch --parsable --job-name={}".format(
                 SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
                 shlex.quote(self.job_name or ""),
-                self.job_description_file,
-            )
+            ),
+            stdin_data=self._get_job_script(),
         )
         backend_job_id = stdout.rstrip()
         return backend_job_id
@@ -315,39 +313,20 @@ class SlurmJobManagerCERN(JobManager):
             )
         return self.docker_img
 
-    def _dump_job_submission_file(self):
-        """Dump job submission file to the Slurm submit node."""
-        job_template = (
+    def _get_job_script(self):
+        """Return the batch script of the job, including its command."""
+        return (
             "#!/bin/bash \n"
             "#SBATCH --output=reana_job.%j.out \n"
             "#SBATCH --error=reana_job.%j.err \n"
             "#SBATCH --partition {partition} \n"
             "#SBATCH --time {time} \n"
             "export PATH=$PATH:/usr/sbin \n"
-            "srun {command}"
+            "srun {command}\n"
         ).format(
             partition=self.partition,
             time=self.timelimit,
             command=self._wrap_singularity_cmd(),
-        )
-        self.slurm_connection.exec_command(
-            'cd {} && job="{}" && echo "$job"> {}'.format(
-                SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
-                job_template,
-                self.job_description_file,
-            )
-        )
-
-    def _dump_job_file(self):
-        """Dump job file."""
-        job_template = "#!/bin/bash \n{}".format(self.cmd)
-        self.slurm_connection.exec_command(
-            'cd {} && job="{}" && echo "$job" > {} && chmod +x {}'.format(
-                SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
-                job_template,
-                self.job_file,
-                self.job_file,
-            )
         )
 
     def _encode_cmd(self, cmd):
@@ -363,7 +342,7 @@ class SlurmJobManagerCERN(JobManager):
                 SLURM_WORKSAPCE=SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
                 REANA_WORKSPACE=SlurmJobManagerCERN.REANA_WORKSPACE_PATH,
                 IMAGE=self._get_container(),
-                CMD="./" + self.job_file,
+                CMD="/bin/bash -c {}".format(shlex.quote(self.cmd)),
             )
         )
         return base_singularity_cmd
