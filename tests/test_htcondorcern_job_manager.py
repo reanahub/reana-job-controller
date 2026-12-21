@@ -1990,6 +1990,18 @@ def test_query_condor_jobs_uses_v2_query():
     )
 
 
+def test_query_condor_jobs_without_jobs():
+    """Do not ask HTCondor about anything when there are no jobs to check."""
+    manager_factory = mock.MagicMock()
+
+    with mock.patch.dict(
+        job_monitor.COMPUTE_BACKENDS, {"htcondorcern": manager_factory}
+    ):
+        assert job_monitor.query_condor_jobs(None, []) == []
+
+    manager_factory.assert_not_called()
+
+
 def test_htcondor_logs_do_not_follow_links(workspace_with_links):
     """Read HTCondor job logs without following links."""
     workspace, outside = workspace_with_links
