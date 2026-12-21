@@ -38,6 +38,62 @@ from reana_job_controller.utils import (
 thread_local = threading.local()
 
 
+SKIP_UNCHANGED_FILES = r"""# Return only the files that the job creates or modifies. If in doubt, for
+# example without GNU find in the image, return all files.
+reana_job_directory="$PWD"
+reana_unchanged_files={unchanged_files}
+reana_input_files=({input_files})
+
+reana_list_input_files() {{
+    LC_ALL=C find "${{reana_input_files[@]}}" -type f \
+        -printf '%C@ %T@ %s %D %i %p\0' 2>/dev/null
+}}
+
+reana_skip_unchanged_files() {{
+    cd "$reana_job_directory" || return
+    LC_ALL=C
+    local file links unchanged_files=()
+    while IFS= read -r -d '' file; do
+        if [ -n "${{reana_initial_files["$file"]:-}}" ]; then
+            unchanged_files+=("${{file#* * * * * }}")
+        fi
+    done < <(reana_list_input_files)
+    # Write a new list, whatever the job has created under its name.
+    rm -rf -- "$reana_unchanged_files"
+    set -o noclobber
+    : >"$reana_unchanged_files" || return
+    [ "${{#unchanged_files[@]}}" -gt 0 ] || return
+    printf '%s\0' "${{unchanged_files[@]}}" >>"$reana_unchanged_files" || return
+    # HTCondor returns the files that symbolic links point to, so keep them.
+    links=$(find . -type l -print -quit) && [ -z "$links" ] || return
+    printf '%s\0' "${{unchanged_files[@]}}" | xargs -0 rm -f --
+}}
+
+if declare -A reana_initial_files 2>/dev/null; then
+    # Changes made within one tick of the file system clock get the same time.
+    # Skip only the files that are older than a file created now, as any later
+    # change gives them another change time.
+    rm -rf -- "$reana_unchanged_files"
+    : >"$reana_unchanged_files"
+    reana_start_time=$(
+        LC_ALL=C find "./$reana_unchanged_files" -printf '%C@' 2>/dev/null
+    )
+    rm -f -- "$reana_unchanged_files"
+    while IFS= read -r -d '' reana_file; do
+        if [[ "${{reana_file%% *}}" < "$reana_start_time" ]]; then
+            reana_initial_files["$reana_file"]=1
+        fi
+    done < <(reana_list_input_files)
+    trap '{cleanup}reana_skip_unchanged_files 2>/dev/null' EXIT
+fi
+"""
+"""Part of the job wrappers that skips the input files left unchanged by a job.
+
+The files are compared by their size and times. The change time is updated by
+any modification, and cannot be set back by the job.
+"""
+
+
 class HTCondorJobManagerCERN(JobManager):
     """CERN HTCondor job management."""
 
@@ -188,10 +244,13 @@ class HTCondorJobManagerCERN(JobManager):
         self.wrapper_path = os.path.join(
             self.file_transfer_workspace, self.wrapper_filename
         )
+        self.unchanged_files_filename = "unchanged_files.{}.list".format(self.job_id)
+        self.input_files = []
         self.input_file_signatures = {}
         self.input_symlinks = set()
         self.internal_output_files = set(self.INTERNAL_OUTPUT_FILES)
         self.internal_output_files.add(self.wrapper_filename)
+        self.internal_output_files.add(self.unchanged_files_filename)
         cern_user = os.environ.get("CERN_USER")
         self.kerberos_cache_files = set()
         if self.kerberos and not cern_user:
@@ -523,9 +582,10 @@ class HTCondorJobManagerCERN(JobManager):
     def _prepare_file_transfer(self):
         """Prepare job inputs and a local destination for the returned sandbox."""
         os.makedirs(self.file_transfer_workspace)
-        self._copy_wrapper_file()
         input_files = self._get_input_files().split(",")
         input_files = [filename for filename in input_files if filename]
+        self.input_files = input_files
+        self._copy_wrapper_file()
         self.input_file_signatures, self.input_symlinks = self._snapshot_workspace()
         untransferable_symlinks = self._find_untransferable_symlinks(
             self.input_symlinks
@@ -603,6 +663,22 @@ class HTCondorJobManagerCERN(JobManager):
             "workspace file: {}".format(relative_path)
         )
 
+    def _get_unchanged_files(self):
+        """Return the input files that the job has listed as unchanged.
+
+        HTCondor returns these files too, from its own copy of the inputs.
+        """
+        path = os.path.join(self.file_transfer_workspace, self.unchanged_files_filename)
+        try:
+            fd = os.open(
+                path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            )
+            with open_regular_file(fd, "rb") as unchanged_files:
+                filenames = unchanged_files.read().split(b"\0")[:-1]
+        except (OSError, ValueError):
+            return set()
+        return {os.path.normpath(os.fsdecode(filename)) for filename in filenames}
+
     def promote_output(self):
         """Move new and modified HTCondor output files into the workspace."""
         if not os.path.isdir(self.file_transfer_workspace):
@@ -612,6 +688,7 @@ class HTCondorJobManagerCERN(JobManager):
                 )
             )
         self._remove_returned_kerberos_credentials()
+        unchanged_files = self._get_unchanged_files()
 
         for root, directories, files in os.walk(self.file_transfer_workspace):
             directories[:] = self._exclude_internal_workflow_paths(
@@ -653,7 +730,8 @@ class HTCondorJobManagerCERN(JobManager):
                 if relative_path in self.internal_output_files:
                     continue
                 if self._was_input_symlink(relative_path):
-                    self._verify_unchanged_input_symlink(relative_path, source)
+                    if relative_path not in unchanged_files:
+                        self._verify_unchanged_input_symlink(relative_path, source)
                     continue
 
                 destination = os.path.join(self.workflow_workspace, relative_path)
@@ -662,11 +740,15 @@ class HTCondorJobManagerCERN(JobManager):
                 destination_exists = os.path.lexists(destination)
 
                 if input_signature is not None:
-                    if not destination_exists or os.path.islink(destination):
-                        self._raise_concurrent_modification(relative_path)
-                    if self._file_signature(destination) != input_signature:
-                        if os.path.isfile(destination) and self._files_equal(
-                            source, destination
+                    if (
+                        not destination_exists
+                        or os.path.islink(destination)
+                        or self._file_signature(destination) != input_signature
+                    ):
+                        # The workspace file has changed while the job was running.
+                        if relative_path in unchanged_files or (
+                            os.path.isfile(destination)
+                            and self._files_equal(source, destination)
                         ):
                             continue
                         self._raise_concurrent_modification(relative_path)
@@ -774,6 +856,24 @@ class HTCondorJobManagerCERN(JobManager):
             os.close(directory_fd)
         return os.fdopen(fd, mode)
 
+    def _format_unchanged_files_setup(self, cleanup=None):
+        """Return the part of the job wrapper that skips unchanged input files.
+
+        :param cleanup: Command that the wrapper already runs on exit, if any.
+        """
+        input_files = [
+            shlex.quote(os.path.join(os.curdir, filename))
+            for filename in self.input_files
+            if filename not in self.internal_output_files
+        ]
+        if not input_files:
+            return ""
+        return SKIP_UNCHANGED_FILES.format(
+            unchanged_files=self.unchanged_files_filename,
+            input_files=" ".join(input_files),
+            cleanup="{}; ".format(cleanup) if cleanup else "",
+        )
+
     def _copy_wrapper_file(self):
         """Write the job wrapper into its per-job transfer directory.
 
@@ -785,10 +885,17 @@ class HTCondorJobManagerCERN(JobManager):
             if not self.unpacked_img:
                 with open(self.DOCKER_WRAPPER_PATH, "rb") as wrapper_file:
                     wrapper = wrapper_file.read()
+                unchanged_files_setup = self._format_unchanged_files_setup(
+                    cleanup="reana_cleanup_kerberos_cache" if self.kerberos else None
+                )
+                if unchanged_files_setup:
+                    shebang, separator, body = wrapper.partition(b"\n")
+                    setup = os.fsencode(unchanged_files_setup)
+                    wrapper = shebang + separator + setup + body
                 if self.kerberos:
-                    wrapper = self._with_kerberos_cache_cleanup(
-                        wrapper.decode("utf-8")
-                    ).encode("utf-8")
+                    wrapper = os.fsencode(
+                        self._with_kerberos_cache_cleanup(os.fsdecode(wrapper))
+                    )
                 with self._create_wrapper_file("wb") as wrapper_file:
                     wrapper_file.write(wrapper)
             else:
@@ -827,7 +934,7 @@ if [ ! -r "$kerberos_cache" ]; then
     exit 1
 fi
 
-container_cache="/srv/${{kerberos_cache#"$scratch_directory"/}}"
+{unchanged_files_setup}container_cache="/srv/${{kerberos_cache#"$scratch_directory"/}}"
 singularity exec \\
     --home "$scratch_directory:/srv" \\
     --bind "$scratch_directory:/srv" \\
@@ -836,19 +943,29 @@ singularity exec \\
     --env "KRB5CCNAME=FILE:$container_cache" \\
     {docker_img} \\
     bash -c {command}
-""".format(docker_img=docker_img, command=command)
+""".format(
+                        docker_img=docker_img,
+                        command=command,
+                        unchanged_files_setup=self._format_unchanged_files_setup(
+                            cleanup="cleanup_kerberos_cache"
+                        ),
+                    )
                 else:
                     template = """#!/bin/bash
-singularity exec \\
+{unchanged_files_setup}singularity exec \\
     --home "$PWD:/srv" \\
     --bind "$PWD:/srv" \\
     --bind /cvmfs \\
     --bind /eos \\
     {docker_img} \\
     bash -c {command}
-""".format(docker_img=docker_img, command=command)
-                with self._create_wrapper_file("w") as wrapper_file:
-                    wrapper_file.write(template)
+""".format(
+                        docker_img=docker_img,
+                        command=command,
+                        unchanged_files_setup=self._format_unchanged_files_setup(),
+                    )
+                with self._create_wrapper_file("wb") as wrapper_file:
+                    wrapper_file.write(os.fsencode(template))
         except Exception as e:
             logging.error(
                 "Failed to copy job wrapper file: {0}".format(e), exc_info=True
