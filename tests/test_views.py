@@ -21,6 +21,7 @@ from reana_commons.job_utils import serialise_job_command
 
 from reana_job_controller.errors import ComputingBackendSubmissionValueError
 from reana_job_controller.job_db import JOB_DB
+from reana_job_controller.slurmcern_job_manager import SlurmJobManagerCERN
 
 
 def test_delete_job(app, mocked_job):
@@ -79,6 +80,31 @@ def test_delete_job_failed_backend(app, mocked_job):
             res = client.delete(url_for("jobs.delete_job", job_id=mocked_job))
             assert res.json == expected_msg
             assert res.status_code == 502
+
+
+def test_delete_slurm_job_failed_backend(app, monkeypatch):
+    """Report a job that Slurm refuses to cancel, quoting its ID in the command."""
+    job_id = str(uuid.uuid4())
+    monkeypatch.setitem(JOB_DB, job_id, {"backend_job_id": "42;cluster"})
+    monkeypatch.setitem(
+        app.config["COMPUTE_BACKENDS"], "slurmcern", lambda: SlurmJobManagerCERN
+    )
+    with (
+        patch("reana_job_controller.slurmcern_job_manager.SSHClient") as ssh_client,
+        app.test_client() as client,
+    ):
+        exec_command = ssh_client.return_value.exec_command
+        exec_command.side_effect = Exception("Access denied\n")
+        response = client.delete(
+            url_for("jobs.delete_job", job_id=job_id),
+            query_string={"compute_backend": "slurmcern"},
+        )
+
+    exec_command.assert_called_once_with("scancel '42;cluster'")
+    assert response.status_code == 502
+    assert response.json == {
+        "message": "Connection to compute backend failed:\nAccess denied"
+    }
 
 
 def test_delete_htcondor_job_cleans_file_transfer(app, monkeypatch):
@@ -184,6 +210,46 @@ def test_shutdown_marks_jobs_that_are_being_stopped(app, stop_error):
     assert response.status_code == (500 if stop_error else 200)
     assert markers_when_stopping == [(True, False)]
     assert job["stopping"] is job["deleted"] is (stop_error is None)
+
+
+@pytest.mark.parametrize("stop_error", [None, Exception("Access denied")])
+def test_shutdown_cancels_slurm_jobs(app, stop_error):
+    """Cancel Slurm jobs, and do not call them stopped if that fails."""
+    job_id = str(uuid.uuid4())
+    job = {
+        "backend_job_id": "738157",
+        "compute_backend": "slurmcern",
+        "deleted": False,
+        "obj": Mock(workflow_workspace="/workspace"),
+    }
+    with (
+        patch.dict(JOB_DB, {job_id: job}, clear=True),
+        patch.dict(
+            "reana_job_controller.config.COMPUTE_BACKENDS",
+            {"slurmcern": lambda: SlurmJobManagerCERN},
+            clear=True,
+        ),
+        patch(
+            "reana_job_controller.rest.retrieve_all_jobs",
+            return_value=[{job_id: {"status": "running"}}],
+        ),
+        patch("reana_job_controller.slurmcern_job_manager.SSHClient") as ssh_client,
+        patch("reana_job_controller.rest.store_job_logs"),
+        patch("reana_job_controller.rest.update_job_status") as update_status,
+        patch("reana_job_controller.rest.job_creation_condition.disable_creation"),
+        app.test_client() as client,
+    ):
+        exec_command = ssh_client.return_value.exec_command
+        exec_command.side_effect = stop_error
+        response = client.get(url_for("jobs.shutdown"))
+
+    exec_command.assert_called_once_with("scancel 738157")
+    if stop_error:
+        assert response.status_code == 500
+        update_status.assert_not_called()
+    else:
+        assert response.status_code == 200
+        update_status.assert_called_once_with(job_id, "stopped")
 
 
 def _post_job(app, job_spec, backend):
