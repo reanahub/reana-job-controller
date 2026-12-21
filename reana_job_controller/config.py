@@ -17,6 +17,17 @@ from reana_commons.config import REANA_COMPONENT_PREFIX
 
 from werkzeug.utils import import_string
 
+
+def _get_positive_integer(name, default):
+    """Read an environment variable that must be a positive integer."""
+    value = os.getenv(name, default)
+    if not value.isdecimal() or int(value) < 1:
+        raise ValueError(
+            "{0} must be a positive integer, not {1!r}".format(name, value)
+        )
+    return int(value)
+
+
 REANA_DB_CLOSE_POOL_CONNECTIONS = bool(
     strtobool(os.getenv("REANA_DB_CLOSE_POOL_CONNECTIONS", "false"))
 )
@@ -255,6 +266,15 @@ usage periodically and evicts a job pod that goes over the limit. This reduces
 the risk that a job fills the local disk of its node, but it is not a hard
 quota: a job can write more than the limit before the eviction. An empty
 value disables the limit.
+"""
+
+HTCONDOR_POLL_INTERVAL = _get_positive_integer("HTCONDOR_POLL_INTERVAL", "120")
+"""Seconds to wait between two checks of the HTCondor jobs."""
+
+HTCONDOR_MAX_MISSING_CHECKS = _get_positive_integer("HTCONDOR_MAX_MISSING_CHECKS", "3")
+"""Number of checks after which a job unknown to HTCondor is marked as failed.
+
+Failed queries do not count.
 """
 
 SLURM_HEADNODE_HOSTNAME = os.getenv("SLURM_HOSTNAME", "hpc-batch.cern.ch")

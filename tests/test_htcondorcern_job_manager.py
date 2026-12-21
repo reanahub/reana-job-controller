@@ -1984,6 +1984,8 @@ def test_query_condor_jobs_uses_v2_query():
             "ExitCode",
             "ExitStatus",
             "HoldReasonCode",
+            "HoldReason",
+            "RemoveReason",
         ],
     )
 
