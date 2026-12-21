@@ -146,6 +146,46 @@ def test_shutdown_cleans_htcondor_file_transfer(app):
     job_manager.cleanup_file_transfer.assert_called_once_with()
 
 
+@pytest.mark.parametrize("stop_error", [None, RuntimeError("cannot stop")])
+def test_shutdown_marks_jobs_that_are_being_stopped(app, stop_error):
+    """Mark a job before stopping it, and take the mark back if that fails."""
+    job_id = str(uuid.uuid4())
+    job = {
+        "backend_job_id": 123,
+        "compute_backend": "htcondorcern",
+        "deleted": False,
+        "obj": Mock(workflow_workspace="/workspace"),
+    }
+    markers_when_stopping = []
+
+    def stop(backend_job_id):
+        markers_when_stopping.append((job["stopping"], job["deleted"]))
+        if stop_error:
+            raise stop_error
+
+    with (
+        patch.dict(JOB_DB, {job_id: job}, clear=True),
+        patch.dict(
+            "reana_job_controller.config.COMPUTE_BACKENDS",
+            {"htcondorcern": lambda: Mock(stop=stop)},
+            clear=True,
+        ),
+        patch(
+            "reana_job_controller.rest.retrieve_all_jobs",
+            return_value=[{job_id: {"status": "running"}}],
+        ),
+        patch("reana_job_controller.rest.store_job_logs"),
+        patch("reana_job_controller.rest.update_job_status"),
+        patch("reana_job_controller.rest.job_creation_condition.disable_creation"),
+        app.test_client() as client,
+    ):
+        response = client.get(url_for("jobs.shutdown"))
+
+    assert response.status_code == (500 if stop_error else 200)
+    assert markers_when_stopping == [(True, False)]
+    assert job["stopping"] is job["deleted"] is (stop_error is None)
+
+
 def _post_job(app, job_spec, backend):
     """Post ``job_spec`` to a test backend, stopping before job execution."""
     job_spec["compute_backend"] = "test"

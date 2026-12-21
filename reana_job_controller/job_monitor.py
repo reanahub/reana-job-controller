@@ -22,6 +22,8 @@ from reana_db.models import Job, JobStatus
 
 from reana_job_controller.config import (
     COMPUTE_BACKENDS,
+    HTCONDOR_MAX_MISSING_CHECKS,
+    HTCONDOR_POLL_INTERVAL,
     SLURM_HEADNODE_GSS_DELEGATE_CREDENTIALS,
     SLURM_HEADNODE_GSS_HOSTNAME,
     SLURM_HEADNODE_HOST_KEYS,
@@ -389,12 +391,78 @@ class JobMonitorHTCondorCERN(JobMonitor):
         update_job_status(job_id, final_status)
         job_dict["deleted"] = True
 
+    def _fail_job(self, job_id, job_dict, message, reason=None):
+        """Publish the failure of a job, unless REANA itself is stopping it."""
+        if job_dict.get("stopping"):
+            return
+        message = "{0}: {1}".format(message, reason) if reason else message + "."
+        logging.error(message)
+        store_job_logs(job_id, message)
+        update_job_status(job_id, "failed")
+        job_dict["obj"].cleanup_file_transfer()
+        job_dict["deleted"] = True
+
+    def _check_job(self, job_id, job_dict, condor_jobs, app):
+        """Publish the final status of a job if it has ended, was held or is lost."""
+        ignore_hold_codes = [35, 16]
+        backend_job_id = job_dict["backend_job_id"]
+        name = "HTCondor job {}".format(backend_job_id)
+        condor_job = next(
+            (job for job in condor_jobs if job["ClusterId"] == backend_job_id), None
+        )
+        is_in_queue = condor_job is not None
+        if not is_in_queue:
+            condor_job = app.htcondor_executor.submit(
+                self.job_manager_cls.find_job_in_history, backend_job_id
+            ).result()
+
+        if condor_job is None:
+            missing_checks = job_dict.get("missing_checks", 0) + 1
+            job_dict["missing_checks"] = missing_checks
+            logging.warning(
+                "%s is neither in the queue nor in the history (check %s of %s).",
+                name,
+                missing_checks,
+                HTCONDOR_MAX_MISSING_CHECKS,
+            )
+            if missing_checks >= HTCONDOR_MAX_MISSING_CHECKS:
+                self._fail_job(
+                    job_id,
+                    job_dict,
+                    name + " was lost, as HTCondor does not know it any more",
+                )
+            return
+
+        job_dict["missing_checks"] = 0
+        if condor_job["JobStatus"] == condorJobStatus["Removed"]:
+            self._fail_job(
+                job_id, job_dict, name + " was removed", condor_job.get("RemoveReason")
+            )
+        elif not is_in_queue:
+            self._fail_job(
+                job_id, job_dict, name + " was found in history", str(condor_job)
+            )
+        elif condor_job["JobStatus"] == condorJobStatus["Completed"]:
+            self._finalise_completed_job(job_id, job_dict, condor_job, app)
+        elif (
+            condor_job["JobStatus"] == condorJobStatus["Held"]
+            and int(condor_job["HoldReasonCode"]) not in ignore_hold_codes
+        ):
+            self.job_manager_cls.stop(backend_job_id)
+            self._fail_job(
+                job_id,
+                job_dict,
+                "{0} was held with reason code {1}".format(
+                    name, condor_job["HoldReasonCode"]
+                ),
+                condor_job.get("HoldReason"),
+            )
+
     def watch_jobs(self, job_db, app):
         """Watch currently running HTCondor jobs.
 
         :param job_db: Dictionary which contains all current jobs.
         """
-        ignore_hold_codes = [35, 16]
         statuses_to_skip = ["finished", "failed", "stopped"]
         while True:
             try:
@@ -420,49 +488,18 @@ class JobMonitorHTCondorCERN(JobMonitor):
                     ):
                         continue
                     try:
-                        condor_job = next(
-                            job
-                            for job in condor_jobs
-                            if job["ClusterId"] == job_dict["backend_job_id"]
+                        self._check_job(job_id, job_dict, condor_jobs, app)
+                    except Exception as error:
+                        logging.error(
+                            "Could not check HTCondor job {0}: {1}".format(
+                                job_dict["backend_job_id"], error
+                            ),
+                            exc_info=True,
                         )
-                    except Exception:
-                        msg = "Job with id {} was not found in schedd.".format(
-                            job_dict["backend_job_id"]
-                        )
-                        logging.error(msg)
-                        future_job_history = app.htcondor_executor.submit(
-                            self.job_manager_cls.find_job_in_history,
-                            job_dict["backend_job_id"],
-                        )
-                        condor_job = future_job_history.result()
-                        if condor_job:
-                            msg = "Job was found in history. {}".format(str(condor_job))
-                            logging.error(msg)
-                            update_job_status(job_id, "failed")
-                            store_job_logs(job_id, msg)
-                            job_dict["obj"].cleanup_file_transfer()
-                            job_dict["deleted"] = True
-                        continue
-                    if condor_job["JobStatus"] == condorJobStatus["Completed"]:
-                        self._finalise_completed_job(job_id, job_dict, condor_job, app)
-                    elif (
-                        condor_job["JobStatus"] == condorJobStatus["Held"]
-                        and int(condor_job["HoldReasonCode"]) not in ignore_hold_codes
-                    ):
-                        msg = ("HTCondor job {} was held with reason code {}.").format(
-                            condor_job["ClusterId"],
-                            condor_job["HoldReasonCode"],
-                        )
-                        logging.info("%s It will be removed.", msg)
-                        self.job_manager_cls.stop(condor_job["ClusterId"])
-                        store_job_logs(job_id, msg)
-                        update_job_status(job_id, "failed")
-                        job_dict["obj"].cleanup_file_transfer()
-                        job_db[job_id]["deleted"] = True
-                time.sleep(120)
+                time.sleep(HTCONDOR_POLL_INTERVAL)
             except Exception as e:
                 logging.error("Unexpected error: {}".format(e), exc_info=True)
-                time.sleep(120)
+                time.sleep(HTCONDOR_POLL_INTERVAL)
 
 
 slurmJobStatus = {
@@ -751,7 +788,15 @@ def format_condor_job_que_query(backend_job_ids):
 
 def query_condor_jobs(app, backend_job_ids):
     """Query condor jobs."""
-    ads = ["ClusterId", "JobStatus", "ExitCode", "ExitStatus", "HoldReasonCode"]
+    ads = [
+        "ClusterId",
+        "JobStatus",
+        "ExitCode",
+        "ExitStatus",
+        "HoldReasonCode",
+        "HoldReason",
+        "RemoveReason",
+    ]
     query = format_condor_job_que_query(backend_job_ids)
     htcondorcern_job_manager_cls = COMPUTE_BACKENDS["htcondorcern"]()
     schedd = htcondorcern_job_manager_cls._get_schedd()

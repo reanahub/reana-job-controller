@@ -814,12 +814,15 @@ def shutdown():
             try:
                 logs = job_manager_cls.get_logs(backend_job_id, workspace=workspace)
                 store_job_logs(job_id, logs)
+                # Let the HTCondor monitor know why the job is about to be removed.
+                JOB_DB[job_id]["stopping"] = True
                 job_manager_cls.stop(backend_job_id)
                 _cleanup_file_transfer(job_id)
                 update_job_status(job_id, JobStatus.stopped.name)
                 # FIXME: ideally also here we would not access the database directly
                 JOB_DB[job_id]["deleted"] = True
             except Exception:
+                JOB_DB[job_id]["stopping"] = False
                 logging.exception(f"Could not stop job {job_id} ({backend_job_id})")
                 failed_to_stop.append((job_id))
 

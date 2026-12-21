@@ -277,7 +277,12 @@ def test_htcondor_cleans_file_transfer_for_held_job():
     app = mock.MagicMock()
     query_future = mock.Mock()
     query_future.result.return_value = [
-        {"ClusterId": 123, "JobStatus": 5, "HoldReasonCode": 1}
+        {
+            "ClusterId": 123,
+            "JobStatus": 5,
+            "HoldReasonCode": 1,
+            "HoldReason": "No space left",
+        }
     ]
     app.htcondor_executor.submit.return_value = query_future
     manager = mock.MagicMock()
@@ -303,11 +308,170 @@ def test_htcondor_cleans_file_transfer_for_held_job():
 
     monitor.job_manager_cls.stop.assert_called_once_with(123)
     store_logs.assert_called_once_with(
-        "reana-job-id", "HTCondor job 123 was held with reason code 1."
+        "reana-job-id", "HTCondor job 123 was held with reason code 1: No space left"
     )
     update_status.assert_called_once_with("reana-job-id", "failed")
     manager.cleanup_file_transfer.assert_called_once_with()
     assert job["deleted"] is True
+
+
+def _run_htcondor_checks(checks, backend_job_ids=(123,), **job_details):
+    """Run one monitor check per item and return the jobs, logs and statuses.
+
+    Each item holds the answers of the HTCondor queue and of the history, where
+    an exception stands for a failed query.
+    """
+    checks = iter(checks)
+    answers = {}
+    logs, statuses = {}, {}
+    job_db = {
+        "job-{}".format(backend_job_id): {
+            "backend_job_id": backend_job_id,
+            "compute_backend": "htcondorcern",
+            "deleted": False,
+            "obj": mock.MagicMock(),
+            "status": "running",
+            **job_details,
+        }
+        for backend_job_id in backend_job_ids
+    }
+
+    def next_check(*args):
+        try:
+            answers["queue"], answers["history"] = next(checks)
+        except StopIteration:
+            raise KeyboardInterrupt
+
+    def answer(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def submit(function, *args, **kwargs):
+        future = mock.Mock()
+        future.result.side_effect = lambda: function(*args, **kwargs)
+        return future
+
+    app = mock.MagicMock()
+    app.htcondor_executor.submit.side_effect = submit
+    next_check()
+    with (
+        mock.patch("reana_job_controller.job_monitor.threading"),
+        mock.patch(
+            "reana_job_controller.job_monitor.query_condor_jobs",
+            side_effect=lambda *args: answer(answers["queue"]),
+        ),
+        mock.patch(
+            "reana_job_controller.job_monitor.store_job_logs",
+            side_effect=logs.__setitem__,
+        ),
+        mock.patch(
+            "reana_job_controller.job_monitor.update_job_status",
+            side_effect=statuses.__setitem__,
+        ),
+        mock.patch(
+            "reana_job_controller.job_monitor.time.sleep", side_effect=next_check
+        ) as sleep,
+        mock.patch("reana_job_controller.job_monitor.HTCONDOR_MAX_MISSING_CHECKS", 3),
+        mock.patch("reana_job_controller.job_monitor.HTCONDOR_POLL_INTERVAL", 7),
+    ):
+        monitor = JobMonitorHTCondorCERN(app=app)
+        with (
+            mock.patch.object(monitor, "job_manager_cls") as job_manager_cls,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            job_manager_cls.find_job_in_history.side_effect = lambda job_id: answer(
+                answers["history"].get(job_id)
+                if isinstance(answers["history"], dict)
+                else answers["history"]
+            )
+            monitor.watch_jobs(job_db, app)
+    assert {call.args for call in sleep.call_args_list} == {(7,)}
+    return job_db, logs, statuses
+
+
+@pytest.mark.usefixtures("mocked_job_managers")
+@pytest.mark.parametrize("is_in_queue", [True, False])
+def test_htcondor_fails_removed_job(is_in_queue):
+    """Fail a removed job, even if HTCondor still keeps it in the queue."""
+    removed = {"ClusterId": 123, "JobStatus": 3, "RemoveReason": "via condor_rm"}
+    check = ([removed], {}) if is_in_queue else ([], {123: removed})
+
+    job_db, logs, statuses = _run_htcondor_checks([check])
+
+    assert statuses == {"job-123": "failed"}
+    assert logs == {"job-123": "HTCondor job 123 was removed: via condor_rm"}
+    assert job_db["job-123"]["deleted"] is True
+    job_db["job-123"]["obj"].cleanup_file_transfer.assert_called_once_with()
+
+
+@pytest.mark.usefixtures("mocked_job_managers")
+@pytest.mark.parametrize("is_in_queue", [True, False])
+def test_htcondor_does_not_fail_job_that_reana_is_stopping(is_in_queue):
+    """Leave the status of a removed job to the shutdown that removed it."""
+    removed = {"ClusterId": 123, "JobStatus": 3, "RemoveReason": "via condor_rm"}
+    check = ([removed], {}) if is_in_queue else ([], {123: removed})
+
+    job_db, logs, statuses = _run_htcondor_checks([check], stopping=True)
+
+    assert (logs, statuses) == ({}, {})
+    assert job_db["job-123"]["deleted"] is False
+
+
+@pytest.mark.usefixtures("mocked_job_managers")
+def test_htcondor_fails_job_missing_for_several_checks():
+    """Fail a job that HTCondor does not know, but only after several checks."""
+    missing = ([], {})
+
+    _, _, statuses = _run_htcondor_checks([missing] * 2)
+    assert statuses == {}
+
+    job_db, logs, statuses = _run_htcondor_checks([missing] * 3)
+    assert statuses == {"job-123": "failed"}
+    assert "HTCondor job 123 was lost" in logs["job-123"]
+    assert job_db["job-123"]["deleted"] is True
+    job_db["job-123"]["obj"].cleanup_file_transfer.assert_called_once_with()
+
+
+@pytest.mark.usefixtures("mocked_job_managers")
+@pytest.mark.parametrize(
+    "check",
+    [
+        pytest.param((RuntimeError("no queue"), {}), id="failed-queue-query"),
+        pytest.param(([], RuntimeError("no history")), id="failed-history-query"),
+    ],
+)
+def test_htcondor_does_not_count_failed_queries_as_missing(check):
+    """Keep a job running for as long as HTCondor cannot be asked about it."""
+    missing = ([], {})
+
+    _, _, statuses = _run_htcondor_checks([missing, missing] + [check] * 5)
+
+    assert statuses == {}
+
+
+@pytest.mark.usefixtures("mocked_job_managers")
+def test_htcondor_counts_only_consecutive_missing_checks():
+    """Start counting again once a missing job has been seen."""
+    missing = ([], {})
+    running = ([{"ClusterId": 123, "JobStatus": 2}], {})
+
+    _, _, statuses = _run_htcondor_checks([missing, missing, running] * 2)
+
+    assert statuses == {}
+
+
+@pytest.mark.usefixtures("mocked_job_managers")
+def test_htcondor_failed_lookup_does_not_affect_other_jobs():
+    """Check the remaining jobs even if the history lookup of one job fails."""
+    held = {"ClusterId": 456, "JobStatus": 5, "HoldReasonCode": 33}
+
+    _, logs, statuses = _run_htcondor_checks(
+        [([held], {123: RuntimeError("no history")})], backend_job_ids=(123, 456)
+    )
+
+    assert statuses == {"job-456": "failed"}
+    assert logs == {"job-456": "HTCondor job 456 was held with reason code 33."}
 
 
 @pytest.mark.parametrize(
