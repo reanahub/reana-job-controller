@@ -1146,6 +1146,9 @@ def _slurm_manager_for(workspace, monkeypatch):
         manager.workflow_logs,
     )
     monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_HOME_PATH", "")
+    monkeypatch.setattr(SlurmJobManagerCERN, "_transferred_files", {})
+    sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
+    sftp.lstat.return_value = mock.Mock(st_mode=0)
     # Uploading changes into the workspace; restore the directory afterwards.
     monkeypatch.chdir(workspace)
     return manager
@@ -1190,6 +1193,200 @@ def test_slurm_upload_failure_is_reported(workspace_with_links, monkeypatch):
     with pytest.raises(IOError, match="connection lost"):
         manager._transfer_inputs()
     sftp.close.assert_called_once_with()
+
+
+@pytest.fixture
+def slurm_transfers(tmp_path, monkeypatch):
+    """Transfer files between a workspace and a directory used as the remote one."""
+    workspace, remote = tmp_path / "workspace", tmp_path / "remote"
+    workspace.mkdir()
+    (workspace / "input.txt").write_text("input")
+    manager = _slurm_manager_for(str(workspace), monkeypatch)
+    manager.slurm_connection.exec_command.return_value = f"{remote}\n"
+    remote_workspace = remote / str(workspace)[1:]
+    remote_workspace.mkdir(parents=True)
+    uploads = []
+
+    def putfo(local_file, path):
+        uploads.append(os.path.relpath(path, remote_workspace))
+        with open(path, "wb") as remote_file:
+            remote_file.write(local_file.read())
+
+    def getfo(path, local_file):
+        with open(path, "rb") as remote_file:
+            local_file.write(remote_file.read())
+
+    def listdir_attr(path):
+        return [
+            mock.Mock(filename=entry.name, st_mode=entry.stat().st_mode)
+            for entry in os.scandir(path)
+        ]
+
+    sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
+    sftp.putfo.side_effect = putfo
+    sftp.getfo.side_effect = getfo
+    sftp.listdir_attr.side_effect = listdir_attr
+    sftp.lstat.side_effect = os.lstat
+
+    def upload():
+        uploads.clear()
+        manager._transfer_inputs()
+        return sorted(uploads)
+
+    def download():
+        SlurmJobManagerCERN._download_dir(sftp, str(remote_workspace), str(workspace))
+
+    return mock.Mock(
+        connection=manager.slurm_connection,
+        workspace=workspace,
+        remote=remote_workspace,
+        sftp=sftp,
+        upload=upload,
+        download=download,
+    )
+
+
+def test_slurm_upload_skips_unchanged_files(slurm_transfers):
+    """Test files that running Slurm jobs may use are not uploaded again."""
+    workspace = slurm_transfers.workspace
+    assert slurm_transfers.upload() == ["input.txt"]
+    assert slurm_transfers.upload() == []
+
+    (workspace / "input.txt").write_text("changed input")
+    (workspace / "new.txt").write_text("new")
+    assert slurm_transfers.upload() == ["input.txt", "new.txt"]
+    assert (slurm_transfers.remote / "input.txt").read_text() == "changed input"
+
+    (slurm_transfers.remote / "new.txt").unlink()
+    assert slurm_transfers.upload() == ["new.txt"]
+
+
+def test_slurm_upload_detects_restored_files(slurm_transfers):
+    """Test changes are found if a file gets an earlier time or content back."""
+    path = slurm_transfers.workspace / "input.txt"
+    slurm_transfers.upload()
+
+    status = path.stat()
+    path.write_text("other")
+    os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns))
+    assert slurm_transfers.upload() == ["input.txt"]
+
+    path.rename(path.with_name("earlier.txt"))
+    path.write_text("later")
+    slurm_transfers.upload()
+    path.with_name("earlier.txt").rename(path)
+    slurm_transfers.upload()
+    assert (slurm_transfers.remote / "input.txt").read_text() == "other"
+
+
+def test_slurm_upload_ignores_permission_changes(slurm_transfers):
+    """Test files are not uploaded again if only their permissions change."""
+    slurm_transfers.upload()
+    result = slurm_transfers.remote / "result.txt"
+    result.write_text("first line\n")
+    slurm_transfers.download()
+    result.write_text("first line\nsecond line\n")
+
+    for mode in (0o600, 0o644):
+        for name in ("input.txt", "result.txt"):
+            (slurm_transfers.workspace / name).chmod(mode)
+        assert slurm_transfers.upload() == []
+
+    assert result.read_text() == "first line\nsecond line\n"
+
+
+def test_slurm_upload_replaces_remote_links(slurm_transfers, tmp_path):
+    """Test an upload does not write to the target of a remote link."""
+    target = tmp_path / "target.txt"
+    target.write_text("target")
+    (slurm_transfers.remote / "input.txt").symlink_to(target)
+    slurm_transfers.sftp.remove.side_effect = os.remove
+
+    assert slurm_transfers.upload() == ["input.txt"]
+    assert target.read_text() == "target"
+    assert not (slurm_transfers.remote / "input.txt").is_symlink()
+
+
+def test_slurm_transfers_do_not_overlap(slurm_transfers, monkeypatch):
+    """Test uploads and downloads wait for each other, before connecting."""
+    connection = slurm_transfers.connection
+    monkeypatch.setattr(
+        "reana_job_controller.slurmcern_job_manager._get_slurm_connection",
+        lambda: connection,
+    )
+    locked = []
+
+    def note_lock(function):
+        def wrapper(*args):
+            locked.append(SlurmJobManagerCERN._transfer_lock.locked())
+            return function(*args)
+
+        return wrapper
+
+    sftp = slurm_transfers.sftp
+    connection.ssh_client.open_sftp.side_effect = note_lock(lambda: sftp)
+    sftp.putfo.side_effect = note_lock(sftp.putfo.side_effect)
+    sftp.getfo.side_effect = note_lock(sftp.getfo.side_effect)
+
+    slurm_transfers.upload()
+    SlurmJobManagerCERN.get_outputs()
+
+    assert locked == [True] * 4
+    assert not SlurmJobManagerCERN._transfer_lock.locked()
+
+
+def test_slurm_upload_keeps_files_being_written_by_jobs(slurm_transfers):
+    """Test the partial output of a running Slurm job is not uploaded back."""
+    slurm_transfers.upload()
+    result = slurm_transfers.remote / "result.txt"
+    result.write_text("first line\n")
+    slurm_transfers.download()
+    assert (slurm_transfers.workspace / "result.txt").read_text() == "first line\n"
+
+    result.write_text("first line\nsecond line\n")
+    assert slurm_transfers.upload() == []
+    slurm_transfers.download()
+
+    assert (slurm_transfers.workspace / "result.txt").read_text() == (
+        "first line\nsecond line\n"
+    )
+
+
+def test_slurm_upload_repeats_interrupted_files(slurm_transfers):
+    """Test the next Slurm job does not use a file uploaded only in part."""
+    remote_file = slurm_transfers.remote / "input.txt"
+    slurm_transfers.upload()
+    remote_file.unlink()
+    putfo = slurm_transfers.sftp.putfo.side_effect
+
+    def interrupted_putfo(local_file, path):
+        remote_file.write_bytes(local_file.read(2))
+        raise IOError("connection lost")
+
+    slurm_transfers.sftp.putfo.side_effect = interrupted_putfo
+    with pytest.raises(IOError, match="connection lost"):
+        slurm_transfers.upload()
+    slurm_transfers.sftp.putfo.side_effect = putfo
+
+    assert slurm_transfers.upload() == ["input.txt"]
+    assert remote_file.read_text() == "input"
+
+
+def test_slurm_failed_download_does_not_undo_results(slurm_transfers):
+    """Test an old file is not uploaded over a result that was not downloaded."""
+    slurm_transfers.upload()
+    remote_file = slurm_transfers.remote / "input.txt"
+    remote_file.write_text("result")
+    getfo = slurm_transfers.sftp.getfo.side_effect
+    slurm_transfers.sftp.getfo.side_effect = IOError("connection lost")
+    with pytest.raises(IOError, match="connection lost"):
+        slurm_transfers.download()
+    slurm_transfers.sftp.getfo.side_effect = getfo
+
+    assert slurm_transfers.upload() == []
+    slurm_transfers.download()
+    assert (slurm_transfers.workspace / "input.txt").read_text() == "result"
+    assert len(SlurmJobManagerCERN._transferred_files) == 1
 
 
 def test_slurm_download_does_not_write_through_links(tmp_path):
@@ -1409,7 +1606,9 @@ def test_slurm_upload_replaces_changed_remote_links(tmp_path, monkeypatch):
     manager = _slurm_manager_for(str(workspace), monkeypatch)
     sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
     sftp.symlink.side_effect = [IOError("exists"), None]
-    sftp.lstat.return_value = mock.Mock(st_mode=S_IFLNK)
+    sftp.lstat.side_effect = lambda path: mock.Mock(
+        st_mode=S_IFLNK if path.endswith("/link") else 0
+    )
     sftp.readlink.return_value = "old-target"
 
     manager._transfer_inputs()

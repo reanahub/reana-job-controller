@@ -11,6 +11,8 @@ import hashlib
 import logging
 import os
 import shlex
+import threading
+import time
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 
 from reana_job_controller.errors import ComputingBackendSubmissionError
@@ -57,6 +59,29 @@ def _get_slurm_connection():
     )
 
 
+class _DigestedFile:
+    """File that computes the digest of the content being read or written."""
+
+    def __init__(self, file):
+        self._file = file
+        self._digest = hashlib.sha256()
+
+    def read(self, size=-1):
+        """Read from the file."""
+        data = self._file.read(size)
+        self._digest.update(data)
+        return data
+
+    def write(self, data):
+        """Write to the file."""
+        self._digest.update(data)
+        return self._file.write(data)
+
+    def digest(self):
+        """Return the digest of the content read or written so far."""
+        return self._digest.digest()
+
+
 class SlurmJobManagerCERN(JobManager):
     """Slurm job management."""
 
@@ -66,6 +91,10 @@ class SlurmJobManagerCERN(JobManager):
     """Absolute REANA workspace path."""
     SLURM_HOME_PATH = os.getenv("SLURM_HOME_PATH", "")
     """Default SLURM home path."""
+    _transferred_files = {}
+    """Version and digest of each workspace file when it was last transferred."""
+    _transfer_lock = threading.Lock()
+    """Lock for uploads and downloads, which use the same files."""
     SLURM_SIF_CACHE_RELATIVE_PATH = ".reana/sif-cache"
     """SIF image cache directory, relative to the SLURM home path.
 
@@ -140,11 +169,12 @@ class SlurmJobManagerCERN(JobManager):
         self.slurm_connection.exec_command(
             "mkdir -p {}".format(SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH)
         )
-        sftp = self.slurm_connection.ssh_client.open_sftp()
-        try:
-            self._upload_workspace(sftp)
-        finally:
-            sftp.close()
+        with SlurmJobManagerCERN._transfer_lock:
+            sftp = self.slurm_connection.ssh_client.open_sftp()
+            try:
+                self._upload_workspace(sftp)
+            finally:
+                sftp.close()
 
     @staticmethod
     def _make_remote_directory(sftp, remote_path):
@@ -176,8 +206,49 @@ class SlurmJobManagerCERN(JobManager):
             sftp.remove(remote_path)
             sftp.symlink(link_target, remote_path)
 
+    @staticmethod
+    def _get_file_version(status):
+        """Return what tells whether a workspace file has changed."""
+        return (
+            status.st_dev,
+            status.st_ino,
+            status.st_size,
+            status.st_mtime_ns,
+            status.st_ctime_ns,
+        )
+
+    @classmethod
+    def _is_transferred(cls, local_file, relative_path, version):
+        """Return whether a workspace file is unchanged since its last transfer."""
+        last_version, digest = cls._transferred_files.get(relative_path, ((), b""))
+        if last_version == version:
+            return True
+        if last_version[:-1] != version[:-1]:
+            return False
+        # Only the change time differs, for example after changing permissions.
+        content = _DigestedFile(local_file)
+        while content.read(1024 * 1024):
+            pass
+        local_file.seek(0)
+        if content.digest() != digest:
+            return False
+        cls._transferred_files[relative_path] = version, digest
+        return True
+
+    @staticmethod
+    def _get_remote_mode(sftp, remote_path):
+        """Return the mode of a remote file or link, or 0 if there is none."""
+        try:
+            return sftp.lstat(remote_path).st_mode
+        except FileNotFoundError:
+            return 0
+
     def _upload_workspace(self, sftp):
-        """Upload the workspace to the Slurm head node."""
+        """Upload new and changed workspace files to the Slurm head node.
+
+        The remote workspace is shared by all the jobs of a workflow. Uploading
+        a file again could disturb the running jobs that read or write it.
+        """
         os.chdir(self.workflow_workspace)
         workspace = self.workflow_workspace
         remote_root = SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH
@@ -219,7 +290,26 @@ class SlurmJobManagerCERN(JobManager):
                 logging.warning("Not uploading %s: %s", relative_path, error)
                 return
             with local_file:
-                sftp.putfo(local_file, remote_path)
+                status = os.fstat(local_file.fileno())
+                if abs(time.time_ns() - status.st_ctime_ns) < 20_000_000:
+                    # File times advance in steps of a few milliseconds. Wait, so
+                    # that any change made after reading the file can be noticed.
+                    time.sleep(0.02)
+                    status = os.fstat(local_file.fileno())
+                version = self._get_file_version(status)
+                remote_mode = self._get_remote_mode(sftp, remote_path)
+                if S_ISREG(remote_mode) and self._is_transferred(
+                    local_file, relative_path, version
+                ):
+                    return
+                if S_ISLNK(remote_mode):
+                    # Replace the link, and not the file that it points to.
+                    sftp.remove(remote_path)
+                # An interrupted upload has to be repeated for the next job.
+                self._transferred_files.pop(relative_path, None)
+                content = _DigestedFile(local_file)
+                sftp.putfo(content, remote_path)
+                self._transferred_files[relative_path] = version, content.digest()
 
         self._make_remote_directory(sftp, remote_root)
         walk_workspace(workspace, upload)
@@ -351,15 +441,16 @@ class SlurmJobManagerCERN(JobManager):
         """Transfer job outputs to REANA."""
         os.chdir(SlurmJobManagerCERN.REANA_WORKSPACE_PATH)
         slurm_connection = _get_slurm_connection()
-        sftp = slurm_connection.ssh_client.open_sftp()
-        try:
-            SlurmJobManagerCERN._download_dir(
-                sftp,
-                SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
-                SlurmJobManagerCERN.REANA_WORKSPACE_PATH,
-            )
-        finally:
-            sftp.close()
+        with SlurmJobManagerCERN._transfer_lock:
+            sftp = slurm_connection.ssh_client.open_sftp()
+            try:
+                SlurmJobManagerCERN._download_dir(
+                    sftp,
+                    SlurmJobManagerCERN.SLURM_WORKSAPCE_PATH,
+                    SlurmJobManagerCERN.REANA_WORKSPACE_PATH,
+                )
+            finally:
+                sftp.close()
 
     def _download_dir(sftp, remote_dir, local_dir, relative_dir=""):
         """Download remote directory content into the workspace ``local_dir``.
@@ -384,13 +475,34 @@ class SlurmJobManagerCERN(JobManager):
                     sftp, remote_path, local_dir, relative_path
                 )
             else:
-                replace_workspace_file(
-                    local_dir,
-                    relative_path,
-                    lambda local_file, remote_path=remote_path: sftp.getfo(
-                        remote_path, local_file
-                    ),
+                SlurmJobManagerCERN._download_file(
+                    sftp, remote_path, local_dir, relative_path
                 )
+
+    def _download_file(sftp, remote_path, local_dir, relative_path):
+        """Download a remote file, noting its version to not upload it again."""
+        written = []
+
+        def write(local_file):
+            content = _DigestedFile(local_file)
+            sftp.getfo(remote_path, content)
+            local_file.flush()
+            written.extend((os.fstat(local_file.fileno()), content.digest()))
+
+        replace_workspace_file(local_dir, relative_path, write)
+        relative_dir, name = os.path.split(relative_path)
+        dir_fd = workspace_utils.open_fd(local_dir, relative_dir)
+        try:
+            status = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        finally:
+            os.close(dir_fd)
+        # The version is final only after the file has got its name and permissions.
+        # Do not note it if the file has been changed again in the meantime.
+        version = SlurmJobManagerCERN._get_file_version(status)
+        if version[:-1] == SlurmJobManagerCERN._get_file_version(written[0])[:-1]:
+            SlurmJobManagerCERN._transferred_files[relative_path] = version, written[1]
 
     def _download_link(sftp, remote_path, local_dir, relative_path):
         """Keep or recreate a symbolic link of the remote workspace locally.
