@@ -7,6 +7,7 @@
 """CERN HTCondor Job Manager."""
 
 import base64
+import contextlib
 import hashlib
 import logging
 import os
@@ -112,6 +113,14 @@ class HTCondorJobManagerCERN(JobManager):
         "snakemake": {".snakemake"},
         "yadage": {"_yadage"},
     }
+    SHARED_WORKFLOW_PATHS = {
+        "snakemake": {os.path.join(".snakemake", "storage")},
+    }
+    """Paths within the workflow-engine state that jobs need.
+
+    Snakemake keeps its local copies of storage files, such as XRootD files,
+    below ``.snakemake/storage``, and passes these paths to the jobs.
+    """
     KRB5_FILE_CACHE_SUFFIXES = (".cc", ".cc.tmp")
     LITERAL_SUBMIT_COMMANDS = (
         "description",
@@ -248,6 +257,7 @@ class HTCondorJobManagerCERN(JobManager):
         self.input_files = []
         self.input_file_signatures = {}
         self.input_symlinks = set()
+        self.staged_paths = set()
         self.internal_output_files = set(self.INTERNAL_OUTPUT_FILES)
         self.internal_output_files.add(self.wrapper_filename)
         self.internal_output_files.add(self.unchanged_files_filename)
@@ -351,7 +361,9 @@ class HTCondorJobManagerCERN(JobManager):
             self._keep_submit_values_literal(submit_description)
             submit = htcondor.Submit(submit_description)  # noqa: F821
             future = current_app.htcondor_executor.submit(self._submit, submit)
-            return future.result()
+            backend_job_id = future.result()
+            self._remove_staged_paths()
+            return backend_job_id
         except Exception:
             self.cleanup_file_transfer()
             raise
@@ -459,22 +471,47 @@ class HTCondorJobManagerCERN(JobManager):
             cls.FILE_TRANSFER_DIRECTORY_SUFFIX
         )
 
+    def _get_shared_workflow_paths(self):
+        """Return the paths within the workflow-engine state that jobs need."""
+        workflow_type = getattr(self.workflow, "type_", None)
+        return self.SHARED_WORKFLOW_PATHS.get(workflow_type, set())
+
+    def _is_shared_workflow_path(self, relative_path):
+        """Return whether a path lies within the engine state that jobs need."""
+        return any(
+            relative_path == path or relative_path.startswith(path + os.sep)
+            for path in self._get_shared_workflow_paths()
+        )
+
     def _is_internal_workflow_path(self, relative_path):
         """Return whether a path contains workflow-engine runtime state."""
         workflow_type = getattr(self.workflow, "type_", None)
         internal_paths = self.INTERNAL_WORKFLOW_PATHS.get(workflow_type, set())
         top_level_path = relative_path.split(os.sep, 1)[0]
-        return top_level_path in internal_paths
+        return top_level_path in internal_paths and not self._is_shared_workflow_path(
+            relative_path
+        )
 
-    def _exclude_internal_workflow_paths(self, root, entries, base_path):
-        """Return entries excluding workflow-engine runtime state paths."""
-        return [
-            entry
-            for entry in entries
-            if not self._is_internal_workflow_path(
-                os.path.relpath(os.path.join(root, entry), base_path)
-            )
-        ]
+    def _exclude_internal_workflow_paths(
+        self, root, entries, base_path, directories=False
+    ):
+        """Return entries excluding workflow-engine runtime state paths.
+
+        :param directories: Whether the entries are directories. Directories
+            that lead to the engine state that jobs need are kept.
+        """
+        kept_entries = []
+        for entry in entries:
+            relative_path = os.path.relpath(os.path.join(root, entry), base_path)
+            if not self._is_internal_workflow_path(relative_path) or (
+                directories
+                and any(
+                    path.startswith(relative_path + os.sep)
+                    for path in self._get_shared_workflow_paths()
+                )
+            ):
+                kept_entries.append(entry)
+        return kept_entries
 
     @staticmethod
     def _hash_file_object(file_object):
@@ -523,7 +560,7 @@ class HTCondorJobManagerCERN(JobManager):
         symlinks = set()
         for root, directories, files in os.walk(self.workflow_workspace):
             directories[:] = self._exclude_internal_workflow_paths(
-                root, directories, self.workflow_workspace
+                root, directories, self.workflow_workspace, directories=True
             )
             files = self._exclude_internal_workflow_paths(
                 root, files, self.workflow_workspace
@@ -596,11 +633,56 @@ class HTCondorJobManagerCERN(JobManager):
                 "outside of the workspace, to the workspace itself, or to internal "
                 "REANA files: {}".format(", ".join(untransferable_symlinks[:10]))
             )
-        transfer_input_files = [
-            os.path.join(self.workflow_workspace, filename) for filename in input_files
-        ]
+        transfer_input_files = []
+        for filename in input_files:
+            if self._is_shared_workflow_path(filename):
+                path = self._stage_shared_workflow_path(filename)
+            else:
+                path = os.path.join(self.workflow_workspace, filename)
+            if path not in transfer_input_files:
+                transfer_input_files.append(path)
         transfer_input_files.append(self.wrapper_path)
         return ",".join(transfer_input_files)
+
+    def _stage_shared_workflow_path(self, relative_path):
+        """Stage engine state that jobs need, and return the path to transfer.
+
+        HTCondor places each transferred path at the top of the job directory.
+        Copy the path with its parent directories into the file-transfer
+        directory, and transfer its top-level directory. Copies leave the
+        workspace files as they are, which the returned outputs are compared
+        with.
+        """
+        top_level_path = relative_path.split(os.sep, 1)[0]
+        self.staged_paths.add(top_level_path)
+        staged_path = os.path.join(self.file_transfer_workspace, relative_path)
+        try:
+            shutil.copytree(
+                os.path.join(self.workflow_workspace, relative_path), staged_path
+            )
+        finally:
+            # Keep the copied directories removable, whatever their permissions,
+            # also after a failed copy.
+            for root, _, _ in os.walk(staged_path):
+                with contextlib.suppress(OSError):
+                    os.chmod(root, stat.S_IMODE(os.stat(root).st_mode) | stat.S_IRWXU)
+        return os.path.join(self.file_transfer_workspace, top_level_path)
+
+    def _remove_staged_paths(self):
+        """Remove the staged engine state once HTCondor has spooled it.
+
+        HTCondor returns the job outputs to the same place later on.
+        """
+        for path in self.staged_paths:
+            try:
+                shutil.rmtree(os.path.join(self.file_transfer_workspace, path))
+            except OSError:
+                # The job is submitted. The outputs are still compared with
+                # the workspace files.
+                logging.error(
+                    "Failed to remove staged HTCondor input: %s", path, exc_info=True
+                )
+        self.staged_paths.clear()
 
     def cleanup_file_transfer(self):
         """Remove the local HTCondor file-transfer workspace."""
@@ -692,7 +774,7 @@ class HTCondorJobManagerCERN(JobManager):
 
         for root, directories, files in os.walk(self.file_transfer_workspace):
             directories[:] = self._exclude_internal_workflow_paths(
-                root, directories, self.file_transfer_workspace
+                root, directories, self.file_transfer_workspace, directories=True
             )
             files = self._exclude_internal_workflow_paths(
                 root, files, self.file_transfer_workspace
@@ -836,6 +918,12 @@ class HTCondorJobManagerCERN(JobManager):
                 and not self._is_internal_workflow_path(item)
             ):
                 input_files.append(item)
+        workspace = os.path.realpath(self.workflow_workspace)
+        for path in sorted(self._get_shared_workflow_paths()):
+            full_path = os.path.join(workspace, path)
+            # Transfer only directories reached without symbolic links.
+            if os.path.isdir(full_path) and os.path.realpath(full_path) == full_path:
+                input_files.append(path)
 
         return ",".join(input_files)
 

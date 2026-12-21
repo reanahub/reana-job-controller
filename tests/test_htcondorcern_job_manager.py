@@ -1237,6 +1237,281 @@ def test_promote_output_ignores_returned_snakemake_engine_state(workspace_manage
     assert not os.path.exists(workspace_manager.file_transfer_workspace)
 
 
+def _write(path, content):
+    """Write a file, creating its parent directories."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as file_:
+        file_.write(content)
+
+
+def _read(path):
+    """Read a file."""
+    with open(path) as file_:
+        return file_.read()
+
+
+@pytest.fixture
+def snakemake_storage_workspace(workspace_manager):
+    """Return a Snakemake workspace with a local copy of a storage file."""
+    workspace_manager.workflow.type_ = "snakemake"
+    workspace = workspace_manager.workflow_workspace
+    _write(os.path.join(workspace, ".snakemake", "storage", "xrootd", "in.root"), "in")
+    _write(os.path.join(workspace, ".snakemake", "incomplete", "marker"), "state")
+    _write(os.path.join(workspace, "storage", "user.txt"), "user")
+    return workspace
+
+
+def test_prepare_file_transfer_stages_snakemake_storage(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Transfer Snakemake's copies of storage files to their place in the job."""
+    workspace = snakemake_storage_workspace
+    staged_state = os.path.join(workspace_manager.file_transfer_workspace, ".snakemake")
+    stored_file = os.path.join(workspace, ".snakemake", "storage", "xrootd", "in.root")
+
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        input_files = workspace_manager._prepare_file_transfer().split(",")
+
+    assert sorted(input_files) == sorted(
+        [
+            os.path.join(workspace, "storage"),
+            staged_state,
+            workspace_manager.wrapper_path,
+        ]
+    )
+    staged_file = os.path.join(staged_state, "storage", "xrootd", "in.root")
+    assert _read(staged_file) == "in"
+    assert not os.path.samefile(staged_file, stored_file)
+    assert os.listdir(staged_state) == ["storage"]
+    assert ".snakemake/storage/xrootd/in.root" in (
+        workspace_manager.input_file_signatures
+    )
+    assert ".snakemake/incomplete/marker" not in (
+        workspace_manager.input_file_signatures
+    )
+
+    workspace_manager._remove_staged_paths()
+
+    assert not os.path.exists(staged_state)
+    assert _read(stored_file) == "in"
+
+
+def test_prepare_file_transfer_removes_read_only_staged_storage(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Remove staged storage directories whatever their permissions."""
+    storage = os.path.join(snakemake_storage_workspace, ".snakemake", "storage")
+    os.chmod(os.path.join(storage, "xrootd"), 0o555)
+    try:
+        with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+            workspace_manager._prepare_file_transfer()
+        workspace_manager._remove_staged_paths()
+    finally:
+        os.chmod(os.path.join(storage, "xrootd"), 0o755)
+
+    assert not os.path.exists(
+        os.path.join(workspace_manager.file_transfer_workspace, ".snakemake")
+    )
+
+
+def test_prepare_file_transfer_removes_partly_staged_storage(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Remove read-only staged storage directories after a failed copy."""
+    storage = os.path.join(snakemake_storage_workspace, ".snakemake", "storage")
+    os.symlink("missing", os.path.join(storage, "xrootd", "dangling"))
+    os.chmod(os.path.join(storage, "xrootd"), 0o555)
+    try:
+        with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+            with pytest.raises(shutil.Error):
+                workspace_manager._prepare_file_transfer()
+        workspace_manager.cleanup_file_transfer()
+    finally:
+        os.chmod(os.path.join(storage, "xrootd"), 0o755)
+
+    assert not os.path.exists(workspace_manager.file_transfer_workspace)
+
+
+def test_remove_staged_paths_keeps_submitted_job(workspace_manager, caplog):
+    """Log a failed removal of staged files, as the job is already submitted."""
+    workspace_manager.staged_paths.add(".snakemake")
+    with mock.patch.object(
+        htcondorcern_job_manager.shutil, "rmtree", side_effect=PermissionError
+    ):
+        workspace_manager._remove_staged_paths()
+
+    assert "Failed to remove staged HTCondor input: .snakemake" in caplog.text
+
+
+def test_prepare_file_transfer_ignores_linked_snakemake_directory(workspace_manager):
+    """Transfer no storage files reached through a linked directory."""
+    workspace_manager.workflow.type_ = "snakemake"
+    workspace = workspace_manager.workflow_workspace
+    _write(os.path.join(workspace, "elsewhere", "storage", "in.root"), "in")
+    os.symlink("elsewhere", os.path.join(workspace, ".snakemake"))
+
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        input_files = workspace_manager._prepare_file_transfer().split(",")
+
+    assert input_files == [
+        os.path.join(workspace, "elsewhere"),
+        workspace_manager.wrapper_path,
+    ]
+
+
+def test_prepare_file_transfer_accepts_links_to_snakemake_storage(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Accept links to storage files, which the jobs receive."""
+    os.symlink(
+        ".snakemake/storage/xrootd/in.root",
+        os.path.join(snakemake_storage_workspace, "in.root"),
+    )
+
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        workspace_manager._prepare_file_transfer()
+
+
+def test_promote_output_returns_snakemake_storage(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Return new and updated storage files, but no other Snakemake state."""
+    workspace = snakemake_storage_workspace
+    returned = workspace_manager.file_transfer_workspace
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        workspace_manager._prepare_file_transfer()
+    workspace_manager._remove_staged_paths()
+
+    _write(os.path.join(returned, ".snakemake", "storage", "xrootd", "in.root"), "new")
+    _write(os.path.join(returned, ".snakemake", "storage", "xrootd", "out.root"), "out")
+    _write(os.path.join(returned, ".snakemake", "incomplete", "marker"), "stale")
+    _write(os.path.join(returned, ".snakemake", "log"), "stale")
+
+    workspace_manager.promote_output()
+
+    storage = os.path.join(workspace, ".snakemake", "storage", "xrootd")
+    assert _read(os.path.join(storage, "in.root")) == "new"
+    assert _read(os.path.join(storage, "out.root")) == "out"
+    assert _read(os.path.join(workspace, ".snakemake", "incomplete", "marker")) == (
+        "state"
+    )
+    assert not os.path.exists(os.path.join(workspace, ".snakemake", "log"))
+    assert os.listdir(os.path.join(workspace, "storage")) == ["user.txt"]
+
+
+def test_promote_output_detects_conflicting_storage_files(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Refuse a returned storage file that has changed in the workspace."""
+    workspace = snakemake_storage_workspace
+    stored_file = os.path.join(workspace, ".snakemake", "storage", "xrootd", "in.root")
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        workspace_manager._prepare_file_transfer()
+    workspace_manager._remove_staged_paths()
+    _write(stored_file, "changed meanwhile")
+    _write(
+        os.path.join(
+            workspace_manager.file_transfer_workspace,
+            ".snakemake",
+            "storage",
+            "xrootd",
+            "in.root",
+        ),
+        "new",
+    )
+
+    with pytest.raises(RuntimeError, match="concurrently modified"):
+        workspace_manager.promote_output()
+
+
+@pytest.mark.parametrize(
+    "returned, unchanged", [("in", True), ("job", False)], ids=["unchanged", "new"]
+)
+def test_promote_output_detects_storage_changes_keeping_modification_time(
+    workspace_manager, snakemake_storage_workspace, returned, unchanged
+):
+    """Keep a storage file changed meanwhile, even with its old modification time."""
+    stored_file = os.path.join(
+        snakemake_storage_workspace, ".snakemake", "storage", "xrootd", "in.root"
+    )
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        workspace_manager._prepare_file_transfer()
+    workspace_manager._remove_staged_paths()
+    status = os.stat(stored_file)
+    # File times change in ticks of the kernel clock, of up to 10 ms.
+    time.sleep(0.02)
+    _write(stored_file, "ne")
+    os.utime(stored_file, ns=(status.st_atime_ns, status.st_mtime_ns))
+    returned_path = os.path.join(".snakemake", "storage", "xrootd", "in.root")
+    _write(
+        os.path.join(workspace_manager.file_transfer_workspace, returned_path), returned
+    )
+
+    with mock.patch.object(
+        workspace_manager,
+        "_get_unchanged_files",
+        return_value={returned_path} if unchanged else set(),
+    ):
+        if unchanged:
+            workspace_manager.promote_output()
+        else:
+            with pytest.raises(RuntimeError, match="concurrently modified"):
+                workspace_manager.promote_output()
+
+    assert _read(stored_file) == "ne"
+
+
+def test_promote_output_accepts_files_linked_to_storage(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Accept outputs of files that share their data with storage files."""
+    workspace = snakemake_storage_workspace
+    os.link(
+        os.path.join(workspace, ".snakemake", "storage", "xrootd", "in.root"),
+        os.path.join(workspace, "in.root"),
+    )
+    os.makedirs(os.path.join(workspace, "data"))
+    _write(os.path.join(workspace, "data", "input.txt"), "data")
+    os.symlink(
+        os.path.join("..", "..", "..", "data", "input.txt"),
+        os.path.join(workspace, ".snakemake", "storage", "xrootd", "data.txt"),
+    )
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        workspace_manager._prepare_file_transfer()
+    workspace_manager._remove_staged_paths()
+    returned = workspace_manager.file_transfer_workspace
+    _write(os.path.join(returned, "in.root"), "updated")
+    _write(os.path.join(returned, "data", "input.txt"), "updated")
+
+    workspace_manager.promote_output()
+
+    assert _read(os.path.join(workspace, "in.root")) == "updated"
+    assert _read(os.path.join(workspace, "data", "input.txt")) == "updated"
+
+
+def test_promote_output_ignores_returned_file_named_like_engine_state(
+    workspace_manager, snakemake_storage_workspace
+):
+    """Do not replace Snakemake's state directory with a returned file."""
+    with mock.patch.object(workspace_manager, "_copy_wrapper_file"):
+        workspace_manager._prepare_file_transfer()
+    workspace_manager._remove_staged_paths()
+    _write(os.path.join(workspace_manager.file_transfer_workspace, ".snakemake"), "x")
+
+    workspace_manager.promote_output()
+
+    assert os.path.isdir(os.path.join(snakemake_storage_workspace, ".snakemake"))
+
+
+def test_execute_removes_staged_files_after_submission(captured_submit):
+    """Remove the staged files once HTCondor has spooled the job inputs."""
+    Manager = htcondorcern_job_manager.HTCondorJobManagerCERN
+    with mock.patch.object(Manager, "_remove_staged_paths") as remove_staged_paths:
+        captured_submit()
+
+    remove_staged_paths.assert_called_once_with()
+
+
 def test_promote_output_deletes_returned_kerberos_cache_before_other_output(
     manager_dependencies, tmp_path, monkeypatch
 ):
