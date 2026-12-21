@@ -732,12 +732,54 @@ def test_htcondor_monitor_handles_job_while_adding_job(
     assert "added-job" in job_db
 
 
+@pytest.mark.parametrize(
+    "job_status, slurm_answer, queries",
+    [
+        pytest.param("running", "RUNNING", 1, id="running-job"),
+        pytest.param("running", RuntimeError("no connection"), 1, id="failed-query"),
+        pytest.param("finished", None, 0, id="no-job-left"),
+    ],
+)
+def test_slurm_monitor_waits_between_checks(
+    app, mocked_job_managers, job_status, slurm_answer, queries
+):
+    """Wait before checking again, whatever the result of the last check."""
+    job = {
+        "backend_job_id": "1",
+        "compute_backend": "slurmcern",
+        "deleted": False,
+        "obj": mock.Mock(),
+        "status": job_status,
+    }
+    job_db = mock.MagicMock()
+    job_db.__getitem__.return_value = job
+    # Leave the endless loop even if the monitor does not wait at all.
+    job_db.copy.side_effect = [{"job": job}] * 2 + [_StopMonitoring]
+    module = "reana_job_controller.job_monitor"
+    with (
+        mock.patch(f"{module}.threading"),
+        mock.patch(f"{module}.SSHClient") as ssh_client,
+        mock.patch(f"{module}.SLURM_POLL_INTERVAL", 7),
+        mock.patch(f"{module}.time.sleep", side_effect=[None, _StopMonitoring]) as wait,
+    ):
+        exec_command = ssh_client.return_value.exec_command
+        exec_command.side_effect = [slurm_answer] * 2
+        with pytest.raises(_StopMonitoring):
+            JobMonitorSlurmCERN(app=app).watch_jobs(job_db)
+
+    assert wait.call_args_list == [mock.call(7)] * 2
+    assert exec_command.call_count == 2 * queries
+
+
 def test_slurm_monitor_handles_job_while_adding_job(
     app, mocked_job_managers, stored_logs, growing_job_db
 ):
     """Handle the added job in the next iteration of the monitor."""
     job_db = growing_job_db("slurmcern")
-    with mock.patch("reana_job_controller.job_monitor.SSHClient") as ssh_client:
+    with (
+        mock.patch("reana_job_controller.job_monitor.SSHClient") as ssh_client,
+        mock.patch("reana_job_controller.job_monitor.time.sleep"),
+    ):
         exec_command = ssh_client.return_value.exec_command
         exec_command.side_effect = ["COMPLETED", _StopMonitoring]
         monitor = JobMonitorSlurmCERN(app=app)

@@ -314,6 +314,9 @@ will be imposed. Please see the following URL for more details
 https://slurm.schedmd.com/sbatch.html (-t, --time)
 """
 
+SLURM_POLL_INTERVAL = _get_positive_integer("SLURM_POLL_INTERVAL", "30")
+"""Seconds to wait between two checks of the Slurm jobs."""
+
 SLURM_SSH_TIMEOUT = float(os.getenv("SLURM_SSH_TIMEOUT", "60"))
 """Seconds to wait for SLURM SSH TCP connection."""
 
