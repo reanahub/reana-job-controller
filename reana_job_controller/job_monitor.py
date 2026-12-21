@@ -29,6 +29,7 @@ from reana_job_controller.config import (
     SLURM_HEADNODE_HOST_KEYS,
     SLURM_HEADNODE_HOSTNAME,
     SLURM_HEADNODE_PORT,
+    SLURM_POLL_INTERVAL,
     SLURM_SSH_TIMEOUT,
     SLURM_SSH_BANNER_TIMEOUT,
     SLURM_SSH_AUTH_TIMEOUT,
@@ -568,9 +569,6 @@ class JobMonitorSlurmCERN(JobMonitor):
                         and not job_db[id]["status"] in statuses_to_skip
                     ):
                         slurm_jobs[job_dict["backend_job_id"]] = id
-                if not slurm_jobs.keys():
-                    continue
-
                 for slurm_job_id, job_dict in slurm_jobs.items():
                     slurm_job_status = slurm_connection.exec_command(
                         f"scontrol show job {slurm_job_id} -o | tr ' ' '\n' | grep JobState | cut -f2 -d '='"
@@ -600,7 +598,7 @@ class JobMonitorSlurmCERN(JobMonitor):
                         )
             except Exception as e:
                 logging.error("Unexpected error: {}".format(e), exc_info=True)
-                time.sleep(120)
+            time.sleep(SLURM_POLL_INTERVAL)
 
 
 @singleton
