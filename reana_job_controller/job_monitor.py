@@ -786,6 +786,10 @@ def format_condor_job_que_query(backend_job_ids):
 
 def query_condor_jobs(app, backend_job_ids):
     """Query condor jobs."""
+    if not backend_job_ids:
+        # HTCondor would return all jobs in the queue for an empty constraint.
+        return []
+
     ads = [
         "ClusterId",
         "JobStatus",
