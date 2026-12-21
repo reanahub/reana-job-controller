@@ -11,8 +11,11 @@
 import base64
 import logging
 import os
+import shlex
+import shutil
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -1546,6 +1549,234 @@ def test_promote_output_rejects_concurrent_modification(workspace_manager):
     with open(destination) as result_file:
         assert result_file.read() == "local change"
     assert os.path.isdir(workspace_manager.file_transfer_workspace)
+
+
+@pytest.fixture
+def run_htcondor_job(
+    manager_dependencies, installed_docker_wrapper, tmp_path, monkeypatch
+):
+    """Run a command in the real job wrapper and return its sandbox like HTCondor."""
+
+    def run(command, files, unpacked_img=False, kerberos=False, tools=None):
+        monkeypatch.setenv("CERN_USER", "johndoe")
+        workspace = tmp_path / "workspace"
+        for filename, content in files.items():
+            (workspace / filename).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / filename).write_text(content)
+        manager = htcondorcern_job_manager.HTCondorJobManagerCERN(
+            docker_img="img",
+            cmd="cd {} ; {}".format(workspace, command),
+            env_vars={},
+            workflow_uuid="uuid",
+            workflow_workspace=str(workspace),
+            job_name="job",
+            unpacked_img=unpacked_img,
+            kerberos=kerberos,
+        )
+        manager.workflow.type_ = "serial"
+        manager._prepare_file_transfer()
+
+        sandbox = tmp_path / "sandbox"
+        shutil.copytree(
+            workspace, sandbox, ignore=shutil.ignore_patterns("*.filetransfer")
+        )
+        shutil.copy(manager.wrapper_path, sandbox)
+        (sandbox / "johndoe.cc").write_text("credential")
+        (sandbox / ".job.ad").write_text("internal")
+
+        # The "container" is the sandbox itself.
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        for name, script in {
+            "singularity": 'exec bash -c "${@: -1}"',
+            **(tools or {}),
+        }.items():
+            (fake_bin / name).write_text("#!/bin/bash\n{}\n".format(script))
+            (fake_bin / name).chmod(0o755)
+        arguments = [] if unpacked_img else shlex.split(manager._format_arguments())
+        # Only files older than the start of the wrapper can be skipped.
+        time.sleep(0.05)
+        result = subprocess.run(
+            ["bash", manager.wrapper_filename, *arguments],
+            cwd=sandbox,
+            env={
+                **os.environ,
+                "PATH": "{}{}{}".format(fake_bin, os.pathsep, os.environ["PATH"]),
+                "KRB5CCNAME": "FILE:{}".format(sandbox / "johndoe.cc"),
+                "_CONDOR_JOB_IWD": str(sandbox),
+                "_CONDOR_SCRATCH_DIR": str(sandbox),
+            },
+            capture_output=True,
+            text=True,
+        )
+        # HTCondor returns the files of the job on top of its copy of the inputs.
+        for source in (workspace, sandbox):
+            shutil.copytree(
+                source,
+                manager.file_transfer_workspace,
+                ignore=shutil.ignore_patterns("*.filetransfer"),
+                dirs_exist_ok=True,
+            )
+        return manager, workspace, sandbox, result
+
+    return run
+
+
+@pytest.mark.parametrize("kerberos", [False, True])
+@pytest.mark.parametrize("unpacked_img", [False, True])
+def test_job_returns_only_new_and_modified_files(
+    run_htcondor_job, unpacked_img, kerberos
+):
+    """Skip unchanged input files, even if they change while the job runs."""
+    unchanged_files = ["unchanged", "deleted", "-sub/it's\n$(unchanged) \\0.txt"]
+    manager, workspace, sandbox, result = run_htcondor_job(
+        "echo 2 > modified; echo 2 > -sub/modified; echo new > -sub/new; exit 3",
+        {
+            **{filename: "1\n" for filename in unchanged_files},
+            "modified": "1\n",
+            "-sub/modified": "1\n",
+        },
+        unpacked_img=unpacked_img,
+        kerberos=kerberos,
+    )
+
+    assert result.returncode == 3
+    assert result.stderr == ""
+    assert not any((sandbox / filename).exists() for filename in unchanged_files)
+    assert (sandbox / "modified").read_text() == "2\n"
+    assert (sandbox / ".job.ad").exists()
+    assert (sandbox / "johndoe.cc").exists() is not kerberos
+
+    (workspace / "unchanged").write_text("changed by another job")
+    (workspace / unchanged_files[2]).write_text("changed by another job")
+    (workspace / "deleted").unlink()
+    (Path(manager.file_transfer_workspace) / "johndoe.cc").unlink(missing_ok=True)
+    manager.promote_output()
+
+    assert {
+        str(path.relative_to(workspace)): path.read_text()
+        for path in workspace.rglob("*")
+        if path.is_file()
+    } == {
+        "unchanged": "changed by another job",
+        unchanged_files[2]: "changed by another job",
+        "modified": "2\n",
+        "-sub/modified": "2\n",
+        "-sub/new": "new\n",
+    }
+
+
+def test_job_modifying_concurrently_modified_file_conflicts(run_htcondor_job):
+    """Detect a file modified by the job, even with the same size and time."""
+    manager, workspace, sandbox, _ = run_htcondor_job(
+        "touch -r file time; echo 2 > file; touch -r time file", {"file": "1\n"}
+    )
+    (workspace / "file").write_text("changed by another job")
+
+    assert (sandbox / "file").read_text() == "2\n"
+    with pytest.raises(RuntimeError, match="concurrently modified.*: file"):
+        manager.promote_output()
+
+
+def test_job_returns_files_modified_within_the_same_clock_tick(run_htcondor_job):
+    """Return a modified file even if its size and times are the same."""
+    find = 'exec {} "${{@//[%][CT]@/0}}"'.format(shutil.which("find"))
+    manager, workspace, _, _ = run_htcondor_job(
+        "echo 2 > file", {"file": "1\n"}, tools={"find": find}
+    )
+
+    assert manager._get_unchanged_files() == set()
+    manager.promote_output()
+    assert (workspace / "file").read_text() == "2\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ln -s result $list",
+        "ln result $list",
+        "mkdir $list",
+        "printf './modified\\0' > $list",
+        "printf './modified\\0' > $list; echo 2 > unchanged",
+    ],
+)
+def test_job_cannot_affect_list_of_unchanged_files(run_htcondor_job, command):
+    """Write a new list, without following or trusting what the job has created."""
+    manager, workspace, _, _ = run_htcondor_job(
+        "id=$(ls job_wrapper.*.sh | cut -d. -f2); list=unchanged_files.$id.list; "
+        "echo result > result; echo 2 > modified; " + command,
+        {"modified": "1\n", "unchanged": "1\n"},
+    )
+
+    assert manager._get_unchanged_files() == (
+        set() if "> unchanged" in command else {"unchanged"}
+    )
+    manager.promote_output()
+    assert (workspace / "result").read_text() == "result\n"
+    assert (workspace / "modified").read_text() == "2\n"
+
+
+def test_job_does_not_see_list_of_unchanged_files(run_htcondor_job):
+    """Do not add files that the job could take for its inputs."""
+    _, _, sandbox, _ = run_htcondor_job("ls *.list > found", {"samples.list": "1\n"})
+
+    assert (sandbox / "found").read_text() == "samples.list\n"
+
+
+def test_job_with_other_locale_skips_unchanged_files(run_htcondor_job, monkeypatch):
+    """Compare the times independently of the locale of the image."""
+    find = '[ "$LC_ALL" = C ] || exit 1; exec {} "$@"'.format(shutil.which("find"))
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    manager, _, _, _ = run_htcondor_job(
+        "true", {"unchanged": "1\n"}, tools={"find": find}
+    )
+
+    assert manager._get_unchanged_files() == {"unchanged"}
+
+
+def test_job_keeps_unchanged_files_for_symlinks(run_htcondor_job):
+    """Keep the input files that symbolic links created by the job can point to."""
+    manager, workspace, sandbox, _ = run_htcondor_job(
+        "ln -s data/input latest", {"data/input": "1\n"}
+    )
+
+    assert (sandbox / "latest").read_text() == "1\n"
+    assert manager._get_unchanged_files() == {"data/input"}
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        {"find": "echo 'find: unrecognized: -printf' >&2; exit 1"},
+        {"find": "exit 127"},
+        {"xargs": "exit 127"},
+    ],
+)
+def test_job_returns_all_files_without_tools(run_htcondor_job, tools):
+    """Return all files if the image lacks the tools to compare them."""
+    manager, workspace, sandbox, result = run_htcondor_job(
+        "echo new > new", {"unchanged": "1\n"}, tools=tools
+    )
+
+    assert (result.returncode, result.stderr) == (0, "")
+    assert (sandbox / "unchanged").exists()
+    manager.promote_output()
+    assert (workspace / "new").read_text() == "new\n"
+
+
+def test_get_unchanged_files_ignores_incomplete_or_linked_list(workspace_manager):
+    """Ignore a truncated last name, and a list that is a symbolic link."""
+    transfer_directory = Path(workspace_manager.file_transfer_workspace)
+    transfer_directory.mkdir()
+    unchanged_files = transfer_directory / workspace_manager.unchanged_files_filename
+    assert workspace_manager._get_unchanged_files() == set()
+
+    unchanged_files.write_bytes(b"./first\0./sub/second\0./thi")
+    assert workspace_manager._get_unchanged_files() == {"first", "sub/second"}
+
+    unchanged_files.rename(transfer_directory / "other")
+    unchanged_files.symlink_to("other")
+    assert workspace_manager._get_unchanged_files() == set()
 
 
 def test_promote_output_detects_replaced_file_with_preserved_metadata(
