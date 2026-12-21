@@ -83,7 +83,7 @@ class SlurmJobManagerCERN(JobManager):
         shared_file_system=False,
         job_name=None,
         slurm_partition=SLURM_PARTITION,
-        slurm_job_timelimit=SLURM_JOB_TIMELIMIT,
+        slurm_time=None,
         **kwargs,
     ):
         """Instanciate Slurm job manager.
@@ -108,8 +108,9 @@ class SlurmJobManagerCERN(JobManager):
         :type job_name: str
         :param slurm_partition: Partition of a Slurm job.
         :type slurm_partition: str
-        :param slurm_job_timelimit: Maximum timelimit of a Slurm job.
-        :type slurm_job_timelimit: str
+        :param slurm_time: Maximum run time of a Slurm job. If not set, the
+            default of the site is used.
+        :type slurm_time: str
         """
         super(SlurmJobManagerCERN, self).__init__(
             docker_img=docker_img,
@@ -126,7 +127,7 @@ class SlurmJobManagerCERN(JobManager):
         self.job_file = "job.sh"
         self.job_description_file = "job_description.sh"
         self.partition = slurm_partition
-        self.timelimit = slurm_job_timelimit
+        self.timelimit = slurm_time or SLURM_JOB_TIMELIMIT
         self.img_type_docker = self._is_img_type_docker()
 
     def _transfer_inputs(self):
