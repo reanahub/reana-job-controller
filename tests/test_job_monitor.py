@@ -670,7 +670,7 @@ def test_slurm_monitor_releases_stored_logs(
     logs_while_waiting = []
 
     def query_job_status():
-        yield slurm_status
+        yield f"JobId=0\n   JobState={slurm_status} Reason=None\n"
         logs_while_waiting.extend(logs() for logs in stored_logs)
         raise _StopMonitoring
 
@@ -735,7 +735,7 @@ def test_htcondor_monitor_handles_job_while_adding_job(
 @pytest.mark.parametrize(
     "job_status, slurm_answer, queries",
     [
-        pytest.param("running", "RUNNING", 1, id="running-job"),
+        pytest.param("running", "   JobState=RUNNING", 1, id="running-job"),
         pytest.param("running", RuntimeError("no connection"), 1, id="failed-query"),
         pytest.param("finished", None, 0, id="no-job-left"),
     ],
@@ -771,6 +771,132 @@ def test_slurm_monitor_waits_between_checks(
     assert exec_command.call_count == 2 * queries
 
 
+RUNNING = "JobId=1 JobName=JobState=FAILED\n   JobState=RUNNING Reason=None\n"
+UNKNOWN = Exception("slurm_load_jobs error: Invalid job id specified\n")
+UNREACHABLE = Exception(
+    "slurm_load_jobs error: Unable to contact slurm controller (connect failure)\n"
+)
+NO_ACCOUNTING = Exception("Slurm accounting storage is disabled\n")
+ACCOUNTING_DOWN = Exception("sacct: error: Problem talking to the database\n")
+LOST = "job logs\nSlurm job 1 was lost, as Slurm does not know it any more."
+
+
+@pytest.mark.parametrize(
+    "answers, status, logs",
+    [
+        pytest.param([UNKNOWN, "COMPLETED\n"], "finished", "job logs", id="finished"),
+        pytest.param(
+            [UNKNOWN, "CANCELLED by 1000\n"], "failed", "job logs", id="cancelled"
+        ),
+        pytest.param([UNKNOWN, ""] * 2, None, None, id="missing-twice"),
+        pytest.param([UNKNOWN, ""] * 3, "failed", LOST, id="not-in-accounting"),
+        pytest.param([UNKNOWN, "RUNNING\n"] * 3, "failed", LOST, id="outdated-state"),
+        pytest.param([UNKNOWN, NO_ACCOUNTING] * 3, "failed", LOST, id="no-accounting"),
+        pytest.param(
+            [UNKNOWN, "SUSPENDED\n", UNKNOWN, "COMPLETED\n"],
+            "finished",
+            "job logs",
+            id="suspended-is-not-final",
+        ),
+        pytest.param(
+            [UNKNOWN, ACCOUNTING_DOWN] * 4 + [UNKNOWN, "COMPLETED\n"],
+            "finished",
+            "job logs",
+            id="accounting-unreachable",
+        ),
+        pytest.param([UNREACHABLE] * 5, None, None, id="slurm-unreachable"),
+        pytest.param(
+            [UNKNOWN, "", UNKNOWN, "", RUNNING, UNKNOWN, ""], None, None, id="back"
+        ),
+        pytest.param(
+            [UNKNOWN, "", UNREACHABLE, UNKNOWN, "", UNREACHABLE, UNKNOWN, ""],
+            "failed",
+            LOST,
+            id="failed-queries-do-not-count",
+        ),
+    ],
+)
+def test_slurm_monitor_finds_out_how_forgotten_jobs_ended(
+    app, mocked_job_managers, answers, status, logs
+):
+    """Ask the accounting about forgotten jobs, and give up after some checks."""
+    job = {
+        "backend_job_id": "1",
+        "compute_backend": "slurmcern",
+        "deleted": False,
+        "obj": mock.Mock(),
+        "status": "running",
+    }
+
+    def wait(seconds):
+        if job["deleted"]:
+            raise _StopMonitoring
+
+    module = "reana_job_controller.job_monitor"
+    with (
+        mock.patch(f"{module}.threading"),
+        mock.patch(f"{module}.SSHClient") as ssh_client,
+        mock.patch(f"{module}.SLURM_MAX_MISSING_CHECKS", 3),
+        mock.patch(f"{module}.time.sleep", side_effect=wait),
+        mock.patch(f"{module}.store_job_logs") as store_logs,
+        mock.patch(f"{module}.update_job_status") as update_status,
+    ):
+        exec_command = ssh_client.return_value.exec_command
+        exec_command.side_effect = [*answers, _StopMonitoring]
+        monitor = JobMonitorSlurmCERN(app=app)
+        with mock.patch.object(monitor, "job_manager_cls") as job_manager:
+            job_manager.get_logs.return_value = "job logs"
+            with pytest.raises(_StopMonitoring):
+                monitor.watch_jobs({"job": job})
+
+    if status is None:
+        assert exec_command.call_count == len(answers) + 1
+        update_status.assert_not_called()
+    else:
+        assert exec_command.call_count == len(answers)
+        update_status.assert_called_once_with("job", status)
+        store_logs.assert_called_once_with("job", logs)
+        job_manager.get_outputs.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "answer", [Exception("Permission denied"), "", "JobId=1 JobName=job"]
+)
+def test_slurm_monitor_checks_other_jobs_after_failed_query(
+    app, mocked_job_managers, answer
+):
+    """Check the other jobs even if one of them cannot be checked."""
+    job_db = {
+        f"job-{number}": {
+            "backend_job_id": number,
+            "compute_backend": "slurmcern",
+            "deleted": False,
+            "obj": mock.Mock(),
+            "status": "running",
+        }
+        for number in (1, 2)
+    }
+    module = "reana_job_controller.job_monitor"
+    with (
+        mock.patch(f"{module}.threading"),
+        mock.patch(f"{module}.SSHClient") as ssh_client,
+        mock.patch(f"{module}.time.sleep", side_effect=_StopMonitoring),
+        mock.patch(f"{module}.store_job_logs") as store_logs,
+        mock.patch(f"{module}.update_job_status") as update_status,
+    ):
+        exec_command = ssh_client.return_value.exec_command
+        exec_command.side_effect = [answer, "   JobState=COMPLETED"]
+        monitor = JobMonitorSlurmCERN(app=app)
+        with mock.patch.object(monitor, "job_manager_cls") as job_manager:
+            job_manager.get_logs.return_value = ""
+            with pytest.raises(_StopMonitoring):
+                monitor.watch_jobs(job_db)
+
+    update_status.assert_called_once_with("job-2", "finished")
+    store_logs.assert_called_once_with("job-2", "")
+    assert job_db["job-1"]["deleted"] is False
+
+
 def test_slurm_monitor_handles_job_while_adding_job(
     app, mocked_job_managers, stored_logs, growing_job_db
 ):
@@ -781,7 +907,7 @@ def test_slurm_monitor_handles_job_while_adding_job(
         mock.patch("reana_job_controller.job_monitor.time.sleep"),
     ):
         exec_command = ssh_client.return_value.exec_command
-        exec_command.side_effect = ["COMPLETED", _StopMonitoring]
+        exec_command.side_effect = ["   JobState=COMPLETED", _StopMonitoring]
         monitor = JobMonitorSlurmCERN(app=app)
         with mock.patch.object(
             monitor,
@@ -792,7 +918,7 @@ def test_slurm_monitor_handles_job_while_adding_job(
                 monitor.watch_jobs(job_db)
 
     assert job_db["first-job"]["deleted"] is True
-    assert ["job 2 " in str(call) for call in exec_command.mock_calls] == [False, True]
+    assert ["job 2'" in str(call) for call in exec_command.mock_calls] == [False, True]
 
 
 def test_compute4punch_monitor_handles_job_while_adding_job(growing_job_db):
