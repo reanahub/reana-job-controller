@@ -400,10 +400,9 @@ class HTCondorJobManagerCERN(JobManager):
                     or decoded_cmd
                 )
             else:
-                if self.workflow_workspace in self.cmd:
-                    base_cmd = (
-                        self._replace_absolute_paths_with_relative(self.cmd) or self.cmd
-                    )
+                base_cmd = (
+                    self._replace_absolute_paths_with_relative(self.cmd) or self.cmd
+                )
         # Jobs start in their sandbox, which holds the workspace files. Its path
         # is known only on the execute node, so the job sets REANA_WORKSPACE.
         base_cmd = 'export REANA_WORKSPACE="$PWD"\n' + base_cmd

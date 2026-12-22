@@ -804,6 +804,19 @@ def test_execute_formats_multiple_environment_variables(captured_submit):
     assert environment.endswith('"')
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    ["echo hello", 'cat "$REANA_WORKSPACE/input" > "$REANA_WORKSPACE/output"'],
+)
+def test_format_arguments_accepts_yadage_commands_without_workspace_path(manager, cmd):
+    """Run Yadage commands that do not mention the workspace path."""
+    manager.workflow.type_ = "yadage"
+    manager.cmd = cmd
+
+    encoded_cmd = shlex.split(manager._format_arguments())[1].split("|")[0]
+    assert base64.b64decode(encoded_cmd).decode().endswith("\n" + cmd)
+
+
 def test_format_env_vars_escapes_quotes(manager):
     """Environment syntax must preserve literal single and double quotes."""
     manager.env_vars = {"QUOTED": "a'b\"c"}
