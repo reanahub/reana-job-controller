@@ -236,15 +236,44 @@ def submit_slurm_job(monkeypatch):
     monkeypatch.setattr(SlurmJobManagerCERN, "create_job_in_db", mock.Mock())
     monkeypatch.setattr(SlurmJobManagerCERN, "cache_job", mock.Mock())
 
-    def submit(cmd="true", job_name="fit"):
+    def submit(cmd="true", job_name="fit", **kwargs):
         connection.exec_command.reset_mock()
         manager = SlurmJobManagerCERN(
-            docker_img="/cvmfs/image.sif", cmd=cmd, job_name=job_name
+            docker_img="/cvmfs/image.sif", cmd=cmd, job_name=job_name, **kwargs
         )
         assert manager.execute() == "42"
         return connection.exec_command.call_args_list
 
     return submit
+
+
+def test_slurm_job_sets_environment_variables(submit_slurm_job):
+    """Set REANA_WORKSPACE and other job variables inside the container."""
+    calls = submit_slurm_job(
+        cmd='printf "%s|%s|%s" "$REANA_WORKSPACE" "$REANA_WORKFLOW_UUID" "$LABEL"',
+        env_vars={"LABEL": "it's $HOME `id`"},
+        workflow_uuid="uuid",
+        workflow_workspace="/reana/ws",
+    )
+
+    job_script = calls[-1].kwargs["stdin_data"]
+    srun_line = next(
+        line for line in job_script.splitlines() if line.startswith("srun ")
+    )
+    container_command = shlex.split(srun_line)[-1]
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("REANA_WORKSPACE", "REANA_WORKFLOW_UUID", "LABEL")
+    }
+    result = subprocess.run(
+        ["bash", "-c", container_command],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == "/reana/ws|uuid|it's $HOME `id`"
 
 
 @pytest.mark.parametrize(

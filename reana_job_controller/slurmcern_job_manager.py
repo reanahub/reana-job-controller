@@ -160,10 +160,10 @@ class SlurmJobManagerCERN(JobManager):
             prettified_cmd=prettified_cmd,
             env_vars=env_vars,
             workflow_uuid=workflow_uuid,
+            workflow_workspace=workflow_workspace,
             job_name=job_name,
         )
         self.compute_backend = "Slurm"
-        self.workflow_workspace = workflow_workspace
         self.cvmfs_mounts = cvmfs_mounts
         self.shared_file_system = shared_file_system
         self.partition = slurm_partition
@@ -459,7 +459,16 @@ class SlurmJobManagerCERN(JobManager):
         )
 
     def _encode_cmd(self, cmd):
-        """Encode base64 cmd."""
+        """Encode base64 cmd, setting the environment variables of the job first.
+
+        The workspace is mounted at the same path in the container, so the
+        variables keep their values, e.g. REANA_WORKSPACE.
+        """
+        exports = "".join(
+            "export {}\n".format(shlex.quote("{}={}".format(key, value)))
+            for key, value in self.env_vars.items()
+        )
+        cmd = exports + cmd
         encoded_cmd = base64.b64encode(cmd.encode("utf-8")).decode("utf-8")
         return "echo {}|base64 -d|bash".format(encoded_cmd)
 
