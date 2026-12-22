@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import shlex
+import stat
 import subprocess
 import uuid
 from types import SimpleNamespace
@@ -38,7 +39,10 @@ from reana_job_controller.kubernetes_job_manager import (
     KubernetesJobManager,
     _get_compatible_kerberos_k8s_config,
 )
-from reana_job_controller.slurmcern_job_manager import SlurmJobManagerCERN
+from reana_job_controller.slurmcern_job_manager import (
+    UPLOAD_PREFIX,
+    SlurmJobManagerCERN,
+)
 
 
 def _build_user_secret(value, secret_type):
@@ -1202,8 +1206,11 @@ def test_slurm_upload_does_not_follow_links(workspace_with_links, monkeypatch):
     workspace, _ = workspace_with_links
     manager = _slurm_manager_for(workspace, monkeypatch)
     sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
-    uploaded = {}
-    sftp.putfo.side_effect = lambda f, remote: uploaded.update({remote: f.read()})
+    written, uploaded = {}, {}
+    sftp.open.side_effect = lambda path, mode: _FakeRemoteFile(path, mode, written)
+    sftp.posix_rename.side_effect = lambda old, new: uploaded.update(
+        {new: written.pop(old)}
+    )
     monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_HOME_PATH", "")
 
     manager._transfer_inputs()
@@ -1230,12 +1237,76 @@ def test_slurm_upload_failure_is_reported(workspace_with_links, monkeypatch):
     workspace, _ = workspace_with_links
     manager = _slurm_manager_for(workspace, monkeypatch)
     sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
-    sftp.putfo.side_effect = IOError("connection lost")
+    sftp.open.side_effect = lambda path, mode: _FakeRemoteFile(
+        path, mode, {}, fail_after=2
+    )
     monkeypatch.setattr(SlurmJobManagerCERN, "SLURM_HOME_PATH", "")
 
     with pytest.raises(IOError, match="connection lost"):
         manager._transfer_inputs()
     sftp.close.assert_called_once_with()
+    (temporary_path,) = sftp.remove.call_args.args
+    assert os.path.basename(temporary_path).startswith(UPLOAD_PREFIX)
+    sftp.posix_rename.assert_not_called()
+
+
+class _FakeRemoteFile:
+    """Remote file opened by SFTP, written to a dictionary or a local path."""
+
+    def __init__(
+        self,
+        path,
+        mode,
+        files=None,
+        fail_after=None,
+        written_modes=None,
+        rejected=False,
+    ):
+        assert mode == "wx"
+        self.path, self.files, self.fail_after = path, files, fail_after
+        self.written_modes, self.written = written_modes, False
+        self.rejected, self.pipelined = rejected, False
+        if files is None:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            # Created with the usual default permissions of SFTP servers.
+            os.fchmod(fd, 0o644)
+            self.file = os.fdopen(fd, "wb")
+        else:
+            assert path not in files
+            files[path] = b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        if self.files is None:
+            self.file.close()
+
+    def chmod(self, mode):
+        os.chmod(self.path, mode)
+
+    def set_pipelined(self, pipelined=True):
+        self.pipelined = pipelined
+
+    def write(self, data):
+        if self.rejected:
+            # Like Paramiko, which does not report rejected pipelined writes.
+            if self.pipelined:
+                return
+            raise IOError("write rejected")
+        if self.written_modes is not None and not self.written:
+            # Note who could read the file when the content arrives.
+            self.written_modes.append(stat.S_IMODE(os.stat(self.path).st_mode))
+        self.written = True
+        if self.fail_after is not None:
+            data = data[: self.fail_after]
+        if self.files is None:
+            self.file.write(data)
+            self.file.flush()
+        else:
+            self.files[self.path] += data
+        if self.fail_after is not None:
+            raise IOError("connection lost")
 
 
 @pytest.fixture
@@ -1250,10 +1321,14 @@ def slurm_transfers(tmp_path, monkeypatch):
     remote_workspace.mkdir(parents=True)
     uploads = []
 
-    def putfo(local_file, path):
-        uploads.append(os.path.relpath(path, remote_workspace))
-        with open(path, "wb") as remote_file:
-            remote_file.write(local_file.read())
+    written_modes = []
+
+    def open_remote(path, mode):
+        return _FakeRemoteFile(path, mode, written_modes=written_modes)
+
+    def posix_rename(old_path, new_path):
+        uploads.append(os.path.relpath(new_path, remote_workspace))
+        os.replace(old_path, new_path)
 
     def getfo(path, local_file):
         with open(path, "rb") as remote_file:
@@ -1266,7 +1341,10 @@ def slurm_transfers(tmp_path, monkeypatch):
         ]
 
     sftp = manager.slurm_connection.ssh_client.open_sftp.return_value
-    sftp.putfo.side_effect = putfo
+    sftp.open.side_effect = open_remote
+    sftp.posix_rename.side_effect = posix_rename
+    sftp.chmod.side_effect = os.chmod
+    sftp.remove.side_effect = os.remove
     sftp.getfo.side_effect = getfo
     sftp.listdir_attr.side_effect = listdir_attr
     sftp.lstat.side_effect = os.lstat
@@ -1286,6 +1364,7 @@ def slurm_transfers(tmp_path, monkeypatch):
         sftp=sftp,
         upload=upload,
         download=download,
+        written_modes=written_modes,
     )
 
 
@@ -1450,7 +1529,7 @@ def test_slurm_transfers_do_not_overlap(slurm_transfers, monkeypatch):
 
     sftp = slurm_transfers.sftp
     connection.ssh_client.open_sftp.side_effect = note_lock(lambda: sftp)
-    sftp.putfo.side_effect = note_lock(sftp.putfo.side_effect)
+    sftp.open.side_effect = note_lock(sftp.open.side_effect)
     sftp.getfo.side_effect = note_lock(sftp.getfo.side_effect)
 
     slurm_transfers.upload()
@@ -1481,20 +1560,99 @@ def test_slurm_upload_repeats_interrupted_files(slurm_transfers):
     """Test the next Slurm job does not use a file uploaded only in part."""
     remote_file = slurm_transfers.remote / "input.txt"
     slurm_transfers.upload()
-    remote_file.unlink()
-    putfo = slurm_transfers.sftp.putfo.side_effect
-
-    def interrupted_putfo(local_file, path):
-        remote_file.write_bytes(local_file.read(2))
-        raise IOError("connection lost")
-
-    slurm_transfers.sftp.putfo.side_effect = interrupted_putfo
+    (slurm_transfers.workspace / "input.txt").write_text("changed input")
+    open_remote = slurm_transfers.sftp.open.side_effect
+    slurm_transfers.sftp.open.side_effect = lambda path, mode: _FakeRemoteFile(
+        path, mode, fail_after=2
+    )
     with pytest.raises(IOError, match="connection lost"):
         slurm_transfers.upload()
-    slurm_transfers.sftp.putfo.side_effect = putfo
+    slurm_transfers.sftp.open.side_effect = open_remote
 
-    assert slurm_transfers.upload() == ["input.txt"]
+    assert os.listdir(slurm_transfers.remote) == ["input.txt"]
     assert remote_file.read_text() == "input"
+    assert slurm_transfers.upload() == ["input.txt"]
+    assert remote_file.read_text() == "changed input"
+
+
+def test_slurm_upload_keeps_files_if_writes_are_rejected(slurm_transfers):
+    """Test a file is not replaced if the server does not accept its content."""
+    remote_file = slurm_transfers.remote / "input.txt"
+    slurm_transfers.upload()
+    (slurm_transfers.workspace / "input.txt").write_text("changed input")
+    open_remote = slurm_transfers.sftp.open.side_effect
+    slurm_transfers.sftp.open.side_effect = lambda path, mode: _FakeRemoteFile(
+        path, mode, rejected=True
+    )
+    with pytest.raises(IOError, match="write rejected"):
+        slurm_transfers.upload()
+    slurm_transfers.sftp.open.side_effect = open_remote
+
+    assert os.listdir(slurm_transfers.remote) == ["input.txt"]
+    assert remote_file.read_text() == "input"
+    assert slurm_transfers.upload() == ["input.txt"]
+    assert remote_file.read_text() == "changed input"
+
+
+def test_slurm_upload_replaces_files_at_once(slurm_transfers):
+    """Test jobs never see a file being uploaded again, and keep reading theirs."""
+    remote_file = slurm_transfers.remote / "input.txt"
+    slurm_transfers.upload()
+    remote_file.chmod(0o6750)
+    (slurm_transfers.workspace / "input.txt").write_text("changed input")
+    open_remote = slurm_transfers.sftp.open.side_effect
+
+    class CheckedRemoteFile(_FakeRemoteFile):
+        def write(self, data):
+            assert remote_file.read_text() == "input"
+            super().write(data)
+            assert remote_file.read_text() == "input"
+
+    slurm_transfers.sftp.open.side_effect = lambda path, mode: CheckedRemoteFile(
+        path, mode
+    )
+    with open(remote_file) as file_of_running_job:
+        assert slurm_transfers.upload() == ["input.txt"]
+        assert file_of_running_job.read() == "input"
+    slurm_transfers.sftp.open.side_effect = open_remote
+
+    assert remote_file.read_text() == "changed input"
+    # Set-ID bits are not kept.
+    assert stat.S_IMODE(remote_file.stat().st_mode) == 0o750
+    assert os.listdir(slurm_transfers.remote) == ["input.txt"]
+
+
+def test_slurm_upload_keeps_replaced_private_files_private(slurm_transfers):
+    """Test a private file stays private while it is uploaded again."""
+    remote_file = slurm_transfers.remote / "input.txt"
+    slurm_transfers.upload()
+    remote_file.chmod(0o600)
+    (slurm_transfers.workspace / "input.txt").write_text("changed input")
+    (slurm_transfers.workspace / "new.txt").write_text("new")
+
+    slurm_transfers.written_modes.clear()
+
+    assert slurm_transfers.upload() == ["input.txt", "new.txt"]
+
+    assert sorted(slurm_transfers.written_modes) == [0o600, 0o644]
+    assert stat.S_IMODE(remote_file.stat().st_mode) == 0o600
+
+
+def test_slurm_download_skips_upload_leftovers(slurm_transfers):
+    """Test a file left over from an interrupted upload is not downloaded."""
+    leftover = UPLOAD_PREFIX + "0123456789abcdef"
+    (slurm_transfers.remote / leftover).write_text("in")
+    (slurm_transfers.remote / (UPLOAD_PREFIX + "summary")).write_text("summary")
+    (slurm_transfers.remote / (UPLOAD_PREFIX + "0123456789abcdef.txt")).write_text("x")
+    results = slurm_transfers.remote / (UPLOAD_PREFIX + "fedcba9876543210")
+    results.mkdir()
+    (results / "result.txt").write_text("result")
+
+    slurm_transfers.download()
+
+    assert not (slurm_transfers.workspace / leftover).exists()
+    for name in ("summary", "0123456789abcdef.txt", "fedcba9876543210/result.txt"):
+        assert (slurm_transfers.workspace / (UPLOAD_PREFIX + name)).exists()
 
 
 def test_slurm_failed_download_does_not_undo_results(slurm_transfers):

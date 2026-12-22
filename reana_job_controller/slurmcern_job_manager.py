@@ -10,10 +10,12 @@ import base64
 import hashlib
 import logging
 import os
+import re
 import shlex
+import shutil
 import threading
 import time
-from stat import S_ISDIR, S_ISLNK, S_ISREG
+from stat import S_IMODE, S_ISDIR, S_ISLNK, S_ISREG
 
 from reana_job_controller.errors import ComputingBackendSubmissionError
 from reana_job_controller.job_manager import JobManager
@@ -60,6 +62,13 @@ def _get_slurm_connection():
         banner_timeout=SLURM_SSH_BANNER_TIMEOUT,
         auth_timeout=SLURM_SSH_AUTH_TIMEOUT,
     )
+
+
+UPLOAD_PREFIX = ".reana-upload-"
+"""Prefix of the temporary names under which files are uploaded."""
+
+UPLOAD_NAME_PATTERN = re.compile(re.escape(UPLOAD_PREFIX) + "[0-9a-f]{16}")
+"""Pattern of the temporary names under which files are uploaded."""
 
 
 class _DigestedFile:
@@ -205,6 +214,44 @@ class SlurmJobManagerCERN(JobManager):
             sftp.mkdir(remote_path)
 
     @staticmethod
+    def _replace_remote_file(sftp, content, remote_path, remote_mode):
+        """Upload a file under a temporary name, and then put it in its place.
+
+        Jobs that have the previous file open keep reading it, and other jobs
+        never see the file partly written. A replaced file keeps its permission
+        bits, and a replaced link is replaced itself, and not its target.
+        """
+        remote_dir = os.path.dirname(remote_path)
+        temporary_path = os.path.join(
+            remote_dir, "{}{}".format(UPLOAD_PREFIX, os.urandom(8).hex())
+        )
+        replaced_mode = None
+        if S_ISREG(remote_mode):
+            # Keep the permission bits, without set-ID or sticky bits.
+            replaced_mode = S_IMODE(remote_mode) & 0o777
+        created = False
+        try:
+            with sftp.open(temporary_path, "wx") as remote_file:
+                created = True
+                if replaced_mode is not None:
+                    # Keep the content private until the file gets the permission
+                    # bits of the replaced file.
+                    remote_file.chmod(0o600)
+                # Without pipelining, every write waits for the server's answer,
+                # so that a rejected write cannot leave a gap in the file.
+                shutil.copyfileobj(content, remote_file, 32768)
+            if replaced_mode is not None:
+                sftp.chmod(temporary_path, replaced_mode)
+            sftp.posix_rename(temporary_path, remote_path)
+        except BaseException:
+            if created:
+                try:
+                    sftp.remove(temporary_path)
+                except Exception:
+                    pass
+            raise
+
+    @staticmethod
     def _make_remote_symlink(sftp, link_target, remote_path):
         """Create a remote symbolic link, replacing an outdated link or file."""
         try:
@@ -342,13 +389,10 @@ class SlurmJobManagerCERN(JobManager):
                     local_file, relative_path, version
                 ):
                     return
-                if S_ISLNK(remote_mode):
-                    # Replace the link, and not the file that it points to.
-                    sftp.remove(remote_path)
                 # An interrupted upload has to be repeated for the next job.
                 self._transferred_files.pop(relative_path, None)
                 content = _DigestedFile(local_file)
-                sftp.putfo(content, remote_path)
+                self._replace_remote_file(sftp, content, remote_path, remote_mode)
                 self._transferred_files[relative_path] = version, content.digest()
 
         self._make_remote_directory(sftp, remote_root)
@@ -511,6 +555,9 @@ class SlurmJobManagerCERN(JobManager):
         dir_items = sftp.listdir_attr(remote_dir)
         for item in dir_items:
             if item.filename in (os.curdir, os.pardir) or os.sep in item.filename:
+                continue
+            if S_ISREG(item.st_mode) and UPLOAD_NAME_PATTERN.fullmatch(item.filename):
+                # Left over from an upload that could not be completed.
                 continue
             if SlurmJobManagerCERN._is_engine_state(
                 os.path.join(relative_dir, item.filename)
