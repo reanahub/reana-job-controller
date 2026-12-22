@@ -1403,6 +1403,23 @@ def test_slurm_upload_ignores_permission_changes(slurm_transfers):
     assert result.read_text() == "first line\nsecond line\n"
 
 
+def test_slurm_upload_skips_touched_files(slurm_transfers):
+    """Test outputs touched by Snakemake after a job are not uploaded again."""
+    slurm_transfers.upload()
+    (slurm_transfers.remote / "result.txt").write_text("result")
+    slurm_transfers.download()
+
+    for name in ("input.txt", "result.txt"):
+        path = slurm_transfers.workspace / name
+        status = path.stat()
+        os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns + 10**9))
+    assert slurm_transfers.upload() == []
+
+    (slurm_transfers.workspace / "result.txt").write_text("RESULT")
+    assert slurm_transfers.upload() == ["result.txt"]
+    assert (slurm_transfers.remote / "result.txt").read_text() == "RESULT"
+
+
 def test_slurm_upload_replaces_remote_links(slurm_transfers, tmp_path):
     """Test an upload does not write to the target of a remote link."""
     target = tmp_path / "target.txt"

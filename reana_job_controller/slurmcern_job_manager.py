@@ -260,9 +260,10 @@ class SlurmJobManagerCERN(JobManager):
         last_version, digest = cls._transferred_files.get(relative_path, ((), b""))
         if last_version == version:
             return True
-        if last_version[:-1] != version[:-1]:
+        if not last_version or last_version[2] != version[2]:
             return False
-        # Only the change time differs, for example after changing permissions.
+        # The file may have been touched or had its permissions changed, for
+        # example by Snakemake after a job, so compare the content.
         content = _DigestedFile(local_file)
         while content.read(1024 * 1024):
             pass
