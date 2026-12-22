@@ -798,7 +798,8 @@ def test_execute_formats_multiple_environment_variables(captured_submit):
     environment = submit["environment"]
 
     assert environment.startswith("\"'CACHE=on' 'LABEL=two words' ")
-    assert "'REANA_WORKSPACE=/data'" in environment
+    # The workspace path of the job controller does not exist on execute nodes.
+    assert "REANA_WORKSPACE" not in environment
     assert "'REANA_WORKFLOW_UUID=uuid'" in environment
     assert environment.endswith('"')
 
@@ -1895,6 +1896,23 @@ def run_htcondor_job(
         return manager, workspace, sandbox, result
 
     return run
+
+
+@pytest.mark.parametrize("kerberos", [False, True])
+@pytest.mark.parametrize("unpacked_img", [False, True])
+def test_job_finds_workspace_files_through_reana_workspace(
+    run_htcondor_job, unpacked_img, kerberos
+):
+    """Set REANA_WORKSPACE to the sandbox of the job, as on Kubernetes."""
+    _, _, sandbox, result = run_htcondor_job(
+        'cat "$REANA_WORKSPACE/input" > "$REANA_WORKSPACE/output"',
+        {"input": "data\n"},
+        unpacked_img=unpacked_img,
+        kerberos=kerberos,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (sandbox / "output").read_text() == "data\n"
 
 
 @pytest.mark.parametrize("kerberos", [False, True])

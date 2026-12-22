@@ -404,6 +404,9 @@ class HTCondorJobManagerCERN(JobManager):
                     base_cmd = (
                         self._replace_absolute_paths_with_relative(self.cmd) or self.cmd
                     )
+        # Jobs start in their sandbox, which holds the workspace files. Its path
+        # is known only on the execute node, so the job sets REANA_WORKSPACE.
+        base_cmd = 'export REANA_WORKSPACE="$PWD"\n' + base_cmd
         return "echo {}|base64 -d".format(
             base64.b64encode(base_cmd.encode("utf-8")).decode("utf-8")
         )
@@ -412,6 +415,9 @@ class HTCondorJobManagerCERN(JobManager):
         """Return job env vars in HTCondor's new environment syntax."""
         entries = []
         for key, value in self.env_vars.items():
+            if key == "REANA_WORKSPACE":
+                # The job sets it to its sandbox, see _format_arguments().
+                continue
             entry = "{0}={1}".format(key, value)
             entry = entry.replace('"', '""').replace("'", "''")
             entries.append("'{0}'".format(entry))
