@@ -151,7 +151,7 @@
   "info": {
     "description": "REANA Job Controller API",
     "title": "reana-job-controller",
-    "version": "0.95.0a8"
+    "version": "0.95.0a9"
   },
   "paths": {
     "/apispec": {},
