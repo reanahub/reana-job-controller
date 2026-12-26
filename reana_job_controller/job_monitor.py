@@ -707,7 +707,6 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                 logging.info(f"Compute4PUNCH JobStatuses: {c4p_job_statuses}")
                 for c4p_job_id, reana_job_id in c4p_job_mapping.items():
                     job_status = None
-                    hold_message = None
                     try:
                         job = c4p_job_statuses[c4p_job_id]
                         c4p_job_status = job["JobStatus"]
@@ -730,10 +729,9 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                             code = job["HoldReasonCode"]
                             if code == self.SPOOLING_INPUT_FILES:
                                 continue
-                            hold_message = (
-                                f"Job {c4p_job_id} was held with reason code {code}"
-                            )
-                            logging.error(hold_message)
+                            job_status = "failed"
+                        elif c4p_job_status == str(condorJobStatus["Removed"]):
+                            # condor_rm may have succeeded before SSH disconnected.
                             job_status = "failed"
                         else:
                             continue
@@ -744,7 +742,7 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                                 c4p_job_id,
                                 job_status,
                                 c4p_connection,
-                                hold_message=hold_message,
+                                job,
                             )
             except Exception as ex:
                 logging.error("Unexpected error: {}".format(ex), exc_info=True)
@@ -757,7 +755,7 @@ class JobMonitorCompute4PUNCH(JobMonitor):
         c4p_job_id,
         job_status,
         c4p_connection,
-        hold_message=None,
+        job,
     ):
         """Store the outputs, status and logs of a completed job.
 
@@ -781,11 +779,22 @@ class JobMonitorCompute4PUNCH(JobMonitor):
         except Exception as error:
             logging.exception(f"Could not read the logs of job {c4p_job_id}.")
             logs = f"The job logs could not be read: {error}"
-        if hold_message:
-            # Wait for get_outputs to return before calling condor_rm. If the
-            # connection drops, the next poll still needs to see the hold.
-            job_db[reana_job_id]["obj"].stop(c4p_job_id)
-            logs += f"\n{hold_message}"
+        if job["JobStatus"] == str(condorJobStatus["Held"]):
+            # Keep the hold visible until output retrieval succeeds.
+            try:
+                self.job_manager_cls.remove_job(c4p_connection, c4p_job_id)
+            except Exception:
+                logging.exception(f"Could not remove held job {c4p_job_id}.")
+                return
+        if job["JobStatus"] in (
+            str(condorJobStatus["Held"]),
+            str(condorJobStatus["Removed"]),
+        ):
+            code = job.get("HoldReasonCode")
+            if code:
+                logs += f"\nJob {c4p_job_id} was held with reason code {code}"
+            else:
+                logs += f"\nJob {c4p_job_id} was removed"
         if failed_outputs:
             job_status = "failed"
             logs += "\nThe following outputs could not be stored in the workspace: "

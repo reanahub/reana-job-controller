@@ -305,8 +305,9 @@ def test_query_c4p_jobs_keeps_hold_text_out_of_tabular_output():
     assert jobs["2.0"]["ExitCode"] == "0"
 
 
-def test_monitor_handles_held_and_completed_jobs():
-    """Retry the transfer for a held job without delaying the other jobs."""
+@pytest.mark.parametrize("failure", ["transfer", "removal", "lost_reply"])
+def test_monitor_handles_held_and_completed_jobs(failure):
+    """Retry a held job without delaying the other jobs in the same poll."""
     module = "reana_job_controller.job_monitor"
     monitor_class = JobMonitorCompute4PUNCH.__closure__[0].cell_contents
     monitor = monitor_class.__new__(monitor_class)
@@ -324,19 +325,22 @@ def test_monitor_handles_held_and_completed_jobs():
         )
     }
     with (
-        mock.patch(f"{module}.SSHClient"),
+        mock.patch(f"{module}.SSHClient") as ssh,
         mock.patch(f"{module}.motley_cue_auth_strategy_factory"),
         mock.patch(f"{module}.query_c4p_jobs") as query,
         mock.patch.object(
             Compute4PUNCHJobManager,
             "get_outputs",
-            side_effect=[EOFError("lost"), [], [], []],
+            side_effect=[EOFError("lost") if failure == "transfer" else [], [], [], []],
         ),
         mock.patch.object(Compute4PUNCHJobManager, "get_logs", return_value="output"),
         mock.patch(f"{module}.update_job_status") as update,
         mock.patch(f"{module}.store_job_logs") as store,
         mock.patch(f"{module}.time.sleep", side_effect=KeyboardInterrupt),
     ):
+        remove = ssh.return_value.exec_command
+        if failure != "transfer":
+            remove.side_effect = [EOFError("lost"), "", ""]
         query.return_value = {
             "1.0": {"JobStatus": "5", "HoldReasonCode": "12"},
             "2.0": {"JobStatus": "5", "HoldReasonCode": "13"},
@@ -346,18 +350,23 @@ def test_monitor_handles_held_and_completed_jobs():
         with pytest.raises(KeyboardInterrupt):
             monitor.watch_jobs(job_db)
 
-        job_db["retry"]["obj"].stop.assert_not_called()
         assert not job_db["retry"]["deleted"]
         assert update.call_args_list == [
             mock.call("held", "failed"),
             mock.call("completed", "finished"),
         ]
+        if failure == "lost_reply":
+            query.return_value["1.0"]["JobStatus"] = "3"
         with pytest.raises(KeyboardInterrupt):
             monitor.watch_jobs(job_db)
 
-    job_db["retry"]["obj"].stop.assert_called_once_with("1.0")
-    job_db["held"]["obj"].stop.assert_called_once_with("2.0")
-    job_db["spooling"]["obj"].stop.assert_not_called()
+    commands = [mock.call("condor_rm 2.0")]
+    if failure != "transfer":
+        commands.insert(0, mock.call("condor_rm 1.0"))
+    if failure != "lost_reply":
+        commands.append(mock.call("condor_rm 1.0"))
+    assert remove.call_args_list == commands
+    assert job_db["retry"]["deleted"]
     assert update.call_args == mock.call("retry", "failed")
     assert store.call_args_list == [
         mock.call(logs="output\nJob 2.0 was held with reason code 13", job_id="held"),
