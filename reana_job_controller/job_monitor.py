@@ -733,10 +733,7 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                             hold_message = (
                                 f"Job {c4p_job_id} was held with reason code {code}"
                             )
-                            if job.get("HoldReason"):
-                                hold_message += f": {job['HoldReason']}"
                             logging.error(hold_message)
-                            job_db[reana_job_id]["obj"].stop(c4p_job_id)
                             job_status = "failed"
                         else:
                             continue
@@ -785,6 +782,9 @@ class JobMonitorCompute4PUNCH(JobMonitor):
             logging.exception(f"Could not read the logs of job {c4p_job_id}.")
             logs = f"The job logs could not be read: {error}"
         if hold_message:
+            # Wait for get_outputs to return before calling condor_rm. If the
+            # connection drops, the next poll still needs to see the hold.
+            job_db[reana_job_id]["obj"].stop(c4p_job_id)
             logs += f"\n{hold_message}"
         if failed_outputs:
             job_status = "failed"
@@ -803,14 +803,8 @@ def query_c4p_jobs(*backend_job_ids: str, ssh_client: SSHClient):
     :type backend_job_ids: str
     :param ssh_client: SSH client used to communicate with Compute4PUNCH
     """
-    attributes = (
-        "JobStatus",
-        "ClusterId",
-        "ProcId",
-        "ExitCode",
-        "HoldReasonCode",
-        "HoldReason",
-    )
+    # Free text such as HoldReason can span multiple rows in -af:t output.
+    attributes = ("JobStatus", "ClusterId", "ProcId", "ExitCode", "HoldReasonCode")
     attributes_string = " ".join(attributes)
 
     formatted_backend_job_ids = " ".join(backend_job_ids)

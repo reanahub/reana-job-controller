@@ -288,19 +288,25 @@ def test_monitor_finishes_every_completed_job(
     assert logs["second"] == "second"
 
 
-def test_query_c4p_jobs_requests_hold_reason():
-    """Ask HTCondor for the hold description as well as the numeric code."""
+def test_query_c4p_jobs_keeps_hold_text_out_of_tabular_output():
+    """A quoted, multiline hold reason must not consume the next job."""
+
+    def condor_output(command):
+        reason = '\t"transfer\nfailed' if "HoldReason" in command.split() else ""
+        return f"5\t1\t0\tundefined\t13{reason}\n4\t2\t0\t0\tundefined\n"
+
     connection = mock.Mock()
-    connection.exec_command.return_value = (
-        "5\t1\t0\tundefined\t13\tInput transfer failed\n"
+    connection.exec_command.side_effect = condor_output
+    jobs = query_c4p_jobs("1.0", "2.0", ssh_client=connection)
+    assert (
+        connection.exec_command.call_args.args[0].split().count("HoldReasonCode") == 2
     )
-    jobs = query_c4p_jobs("1.0", ssh_client=connection)
-    assert connection.exec_command.call_args.args[0].split().count("HoldReason") == 2
-    assert jobs["1.0"]["HoldReason"] == "Input transfer failed"
+    assert jobs["1.0"]["HoldReasonCode"] == "13"
+    assert jobs["2.0"]["ExitCode"] == "0"
 
 
-def test_monitor_handles_held_and_completed_jobs_in_one_poll():
-    """Report a terminal hold without stopping a spooling job or skipping later jobs."""
+def test_monitor_handles_held_and_completed_jobs():
+    """Retry the transfer for a held job without delaying the other jobs."""
     module = "reana_job_controller.job_monitor"
     monitor_class = JobMonitorCompute4PUNCH.__closure__[0].cell_contents
     monitor = monitor_class.__new__(monitor_class)
@@ -313,39 +319,51 @@ def test_monitor_handles_held_and_completed_jobs_in_one_poll():
             "deleted": False,
             "obj": mock.Mock(workflow_workspace="/workspace"),
         }
-        for index, name in enumerate(("held", "spooling", "completed"), start=1)
+        for index, name in enumerate(
+            ("retry", "held", "spooling", "completed"), start=1
+        )
     }
     with (
         mock.patch(f"{module}.SSHClient"),
         mock.patch(f"{module}.motley_cue_auth_strategy_factory"),
         mock.patch(f"{module}.query_c4p_jobs") as query,
-        mock.patch.object(Compute4PUNCHJobManager, "get_outputs", return_value=[]),
+        mock.patch.object(
+            Compute4PUNCHJobManager,
+            "get_outputs",
+            side_effect=[EOFError("lost"), [], [], []],
+        ),
         mock.patch.object(Compute4PUNCHJobManager, "get_logs", return_value="output"),
         mock.patch(f"{module}.update_job_status") as update,
         mock.patch(f"{module}.store_job_logs") as store,
         mock.patch(f"{module}.time.sleep", side_effect=KeyboardInterrupt),
-        pytest.raises(KeyboardInterrupt),
     ):
         query.return_value = {
-            "1.0": {
-                "JobStatus": "5",
-                "HoldReasonCode": "13",
-                "HoldReason": "Input transfer failed",
-            },
-            "2.0": {"JobStatus": "5", "HoldReasonCode": "16"},
-            "3.0": {"JobStatus": "4", "ExitCode": "0"},
+            "1.0": {"JobStatus": "5", "HoldReasonCode": "12"},
+            "2.0": {"JobStatus": "5", "HoldReasonCode": "13"},
+            "3.0": {"JobStatus": "5", "HoldReasonCode": "16"},
+            "4.0": {"JobStatus": "4", "ExitCode": "0"},
         }
-        monitor.watch_jobs(job_db)
+        with pytest.raises(KeyboardInterrupt):
+            monitor.watch_jobs(job_db)
 
-    job_db["held"]["obj"].stop.assert_called_once_with("1.0")
+        job_db["retry"]["obj"].stop.assert_not_called()
+        assert not job_db["retry"]["deleted"]
+        assert update.call_args_list == [
+            mock.call("held", "failed"),
+            mock.call("completed", "finished"),
+        ]
+        with pytest.raises(KeyboardInterrupt):
+            monitor.watch_jobs(job_db)
+
+    job_db["retry"]["obj"].stop.assert_called_once_with("1.0")
+    job_db["held"]["obj"].stop.assert_called_once_with("2.0")
     job_db["spooling"]["obj"].stop.assert_not_called()
-    assert update.call_args_list == [
-        mock.call("held", "failed"),
-        mock.call("completed", "finished"),
+    assert update.call_args == mock.call("retry", "failed")
+    assert store.call_args_list == [
+        mock.call(logs="output\nJob 2.0 was held with reason code 13", job_id="held"),
+        mock.call(logs="output", job_id="completed"),
+        mock.call(logs="output\nJob 1.0 was held with reason code 12", job_id="retry"),
     ]
-    assert "Input transfer failed" in store.call_args_list[0].kwargs["logs"]
-    assert "output" in store.call_args_list[0].kwargs["logs"]
-    assert store.call_args_list[1] == mock.call(logs="output", job_id="completed")
 
 
 def test_download_creates_a_missing_workspace(tmp_path):
