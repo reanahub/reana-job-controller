@@ -16,7 +16,7 @@ from unittest import mock
 import pytest
 
 from reana_job_controller.compute4punch_job_manager import Compute4PUNCHJobManager
-from reana_job_controller.job_monitor import JobMonitorCompute4PUNCH
+from reana_job_controller.job_monitor import JobMonitorCompute4PUNCH, query_c4p_jobs
 from reana_job_controller.utils import resolve_workspace_entry
 
 MODULE = "reana_job_controller.compute4punch_job_manager"
@@ -286,6 +286,66 @@ def test_monitor_finishes_every_completed_job(
         assert expected_log in logs["first"]
     assert statuses["second"] == "finished"
     assert logs["second"] == "second"
+
+
+def test_query_c4p_jobs_requests_hold_reason():
+    """Ask HTCondor for the hold description as well as the numeric code."""
+    connection = mock.Mock()
+    connection.exec_command.return_value = (
+        "5\t1\t0\tundefined\t13\tInput transfer failed\n"
+    )
+    jobs = query_c4p_jobs("1.0", ssh_client=connection)
+    assert connection.exec_command.call_args.args[0].split().count("HoldReason") == 2
+    assert jobs["1.0"]["HoldReason"] == "Input transfer failed"
+
+
+def test_monitor_handles_held_and_completed_jobs_in_one_poll():
+    """Report a terminal hold without stopping a spooling job or skipping later jobs."""
+    module = "reana_job_controller.job_monitor"
+    monitor_class = JobMonitorCompute4PUNCH.__closure__[0].cell_contents
+    monitor = monitor_class.__new__(monitor_class)
+    monitor.job_manager_cls = Compute4PUNCHJobManager
+    job_db = {
+        name: {
+            "backend_job_id": f"{index}.0",
+            "compute_backend": "compute4punch",
+            "status": "running",
+            "deleted": False,
+            "obj": mock.Mock(workflow_workspace="/workspace"),
+        }
+        for index, name in enumerate(("held", "spooling", "completed"), start=1)
+    }
+    with (
+        mock.patch(f"{module}.SSHClient"),
+        mock.patch(f"{module}.motley_cue_auth_strategy_factory"),
+        mock.patch(f"{module}.query_c4p_jobs") as query,
+        mock.patch.object(Compute4PUNCHJobManager, "get_outputs", return_value=[]),
+        mock.patch.object(Compute4PUNCHJobManager, "get_logs", return_value="output"),
+        mock.patch(f"{module}.update_job_status") as update,
+        mock.patch(f"{module}.store_job_logs") as store,
+        mock.patch(f"{module}.time.sleep", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        query.return_value = {
+            "1.0": {
+                "JobStatus": "5",
+                "HoldReasonCode": "13",
+                "HoldReason": "Input transfer failed",
+            },
+            "2.0": {"JobStatus": "5", "HoldReasonCode": "16"},
+            "3.0": {"JobStatus": "4", "ExitCode": "0"},
+        }
+        monitor.watch_jobs(job_db)
+
+    job_db["held"]["obj"].stop.assert_called_once_with("1.0")
+    job_db["spooling"]["obj"].stop.assert_not_called()
+    assert update.call_args_list == [
+        mock.call("held", "failed"),
+        mock.call("completed", "finished"),
+    ]
+    assert "Input transfer failed" in store.call_args_list[0].kwargs["logs"]
+    assert "output" in store.call_args_list[0].kwargs["logs"]
+    assert store.call_args_list[1] == mock.call(logs="output", job_id="completed")
 
 
 def test_download_creates_a_missing_workspace(tmp_path):

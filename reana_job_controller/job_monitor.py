@@ -663,6 +663,8 @@ class JobMonitorSlurmCERN(JobMonitor):
 class JobMonitorCompute4PUNCH(JobMonitor):
     """HTCondor jobs monitor Compute4PUNCH."""
 
+    SPOOLING_INPUT_FILES = "16"
+
     def __init__(self, **kwargs):
         """Initialize Compute4PUNCH job monitor thread."""
         self.job_manager_cls = COMPUTE_BACKENDS["compute4punch"]()
@@ -705,8 +707,10 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                 logging.info(f"Compute4PUNCH JobStatuses: {c4p_job_statuses}")
                 for c4p_job_id, reana_job_id in c4p_job_mapping.items():
                     job_status = None
+                    hold_message = None
                     try:
-                        c4p_job_status = c4p_job_statuses[c4p_job_id]["JobStatus"]
+                        job = c4p_job_statuses[c4p_job_id]
+                        c4p_job_status = job["JobStatus"]
                         logging.debug(f"JobStatus of {c4p_job_id} is {c4p_job_status}")
                     except KeyError:
                         msg = f"Job {c4p_job_id} was not found on "
@@ -718,18 +722,21 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                         store_job_logs(logs=msg, job_id=reana_job_id)
                     else:
                         if c4p_job_status == str(condorJobStatus["Completed"]):
-                            if c4p_job_statuses[c4p_job_id]["ExitCode"] == "0":
+                            if job["ExitCode"] == "0":
                                 job_status = "finished"
                             else:
                                 job_status = "failed"
                         elif c4p_job_status == str(condorJobStatus["Held"]):
-                            if c4p_job_statuses[c4p_job_id]["HoldReasonCode"] == "16":
-                                # HoldReasonCode 16 means input files are being spooled.
+                            code = job["HoldReasonCode"]
+                            if code == self.SPOOLING_INPUT_FILES:
                                 continue
-                            logging.debug(
-                                f"Job {c4p_job_id} was held, will delete and set as failed"
+                            hold_message = (
+                                f"Job {c4p_job_id} was held with reason code {code}"
                             )
-                            self.job_manager_cls.stop(c4p_job_id)
+                            if job.get("HoldReason"):
+                                hold_message += f": {job['HoldReason']}"
+                            logging.error(hold_message)
+                            job_db[reana_job_id]["obj"].stop(c4p_job_id)
                             job_status = "failed"
                         else:
                             continue
@@ -740,12 +747,21 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                                 c4p_job_id,
                                 job_status,
                                 c4p_connection,
+                                hold_message=hold_message,
                             )
             except Exception as ex:
                 logging.error("Unexpected error: {}".format(ex), exc_info=True)
             time.sleep(120)
 
-    def _finish_job(self, job_db, reana_job_id, c4p_job_id, job_status, c4p_connection):
+    def _finish_job(
+        self,
+        job_db,
+        reana_job_id,
+        c4p_job_id,
+        job_status,
+        c4p_connection,
+        hold_message=None,
+    ):
         """Store the outputs, status and logs of a completed job.
 
         If the connection fails, the job is left to the next iteration. A job
@@ -768,6 +784,8 @@ class JobMonitorCompute4PUNCH(JobMonitor):
         except Exception as error:
             logging.exception(f"Could not read the logs of job {c4p_job_id}.")
             logs = f"The job logs could not be read: {error}"
+        if hold_message:
+            logs += f"\n{hold_message}"
         if failed_outputs:
             job_status = "failed"
             logs += "\nThe following outputs could not be stored in the workspace: "
@@ -785,7 +803,14 @@ def query_c4p_jobs(*backend_job_ids: str, ssh_client: SSHClient):
     :type backend_job_ids: str
     :param ssh_client: SSH client used to communicate with Compute4PUNCH
     """
-    attributes = ("JobStatus", "ClusterId", "ProcId", "ExitCode", "HoldReasonCode")
+    attributes = (
+        "JobStatus",
+        "ClusterId",
+        "ProcId",
+        "ExitCode",
+        "HoldReasonCode",
+        "HoldReason",
+    )
     attributes_string = " ".join(attributes)
 
     formatted_backend_job_ids = " ".join(backend_job_ids)
