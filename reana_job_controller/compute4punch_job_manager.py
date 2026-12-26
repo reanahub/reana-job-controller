@@ -209,6 +209,11 @@ class Compute4PUNCHJobManager(JobManager):
         finally:
             sftp_client.close()
 
+    @staticmethod
+    def remove_job(c4p_connection, backend_job_id: str) -> None:
+        """Remove a job, propagating errors so the monitor can retry."""
+        c4p_connection.exec_command(f"condor_rm {backend_job_id}")
+
     def stop(self, backend_job_id: str) -> None:
         """
         Stop job execution.
@@ -217,7 +222,7 @@ class Compute4PUNCHJobManager(JobManager):
         :type backend_job_id: str
         """
         try:
-            self.c4p_connection.exec_command(f"condor_rm {backend_job_id}")
+            self.remove_job(self.c4p_connection, backend_job_id)
         except Exception as ex:
             logging.error(ex, exc_info=True)
 

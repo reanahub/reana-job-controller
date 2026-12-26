@@ -663,6 +663,8 @@ class JobMonitorSlurmCERN(JobMonitor):
 class JobMonitorCompute4PUNCH(JobMonitor):
     """HTCondor jobs monitor Compute4PUNCH."""
 
+    SPOOLING_INPUT_FILES = "16"
+
     def __init__(self, **kwargs):
         """Initialize Compute4PUNCH job monitor thread."""
         self.job_manager_cls = COMPUTE_BACKENDS["compute4punch"]()
@@ -704,9 +706,13 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                 )
                 logging.info(f"Compute4PUNCH JobStatuses: {c4p_job_statuses}")
                 for c4p_job_id, reana_job_id in c4p_job_mapping.items():
+                    if job_db[reana_job_id].get("stopping"):
+                        # Shutdown owns the job's status and logs.
+                        continue
                     job_status = None
                     try:
-                        c4p_job_status = c4p_job_statuses[c4p_job_id]["JobStatus"]
+                        job = c4p_job_statuses[c4p_job_id]
+                        c4p_job_status = job["JobStatus"]
                         logging.debug(f"JobStatus of {c4p_job_id} is {c4p_job_status}")
                     except KeyError:
                         msg = f"Job {c4p_job_id} was not found on "
@@ -718,18 +724,17 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                         store_job_logs(logs=msg, job_id=reana_job_id)
                     else:
                         if c4p_job_status == str(condorJobStatus["Completed"]):
-                            if c4p_job_statuses[c4p_job_id]["ExitCode"] == "0":
+                            if job["ExitCode"] == "0":
                                 job_status = "finished"
                             else:
                                 job_status = "failed"
                         elif c4p_job_status == str(condorJobStatus["Held"]):
-                            if c4p_job_statuses[c4p_job_id]["HoldReasonCode"] == "16":
-                                # HoldReasonCode 16 means input files are being spooled.
+                            code = job["HoldReasonCode"]
+                            if code == self.SPOOLING_INPUT_FILES:
                                 continue
-                            logging.debug(
-                                f"Job {c4p_job_id} was held, will delete and set as failed"
-                            )
-                            self.job_manager_cls.stop(c4p_job_id)
+                            job_status = "failed"
+                        elif c4p_job_status == str(condorJobStatus["Removed"]):
+                            # condor_rm may have succeeded before SSH disconnected.
                             job_status = "failed"
                         else:
                             continue
@@ -740,18 +745,28 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                                 c4p_job_id,
                                 job_status,
                                 c4p_connection,
+                                job,
                             )
             except Exception as ex:
                 logging.error("Unexpected error: {}".format(ex), exc_info=True)
             time.sleep(120)
 
-    def _finish_job(self, job_db, reana_job_id, c4p_job_id, job_status, c4p_connection):
+    def _finish_job(
+        self,
+        job_db,
+        reana_job_id,
+        c4p_job_id,
+        job_status,
+        c4p_connection,
+        job,
+    ):
         """Store the outputs, status and logs of a completed job.
 
         If the connection fails, the job is left to the next iteration. A job
         whose outputs cannot all be stored has failed.
         """
-        workflow_workspace = job_db[reana_job_id]["obj"].workflow_workspace
+        job_dict = job_db[reana_job_id]
+        workflow_workspace = job_dict["obj"].workflow_workspace
         try:
             failed_outputs = self.job_manager_cls.get_outputs(
                 c4p_connection=c4p_connection,
@@ -761,6 +776,8 @@ class JobMonitorCompute4PUNCH(JobMonitor):
         except Exception:
             logging.exception(f"Could not download the outputs of job {c4p_job_id}.")
             return
+        if job_dict.get("stopping"):
+            return
         try:
             logs = self.job_manager_cls.get_logs(
                 backend_job_id=c4p_job_id, workspace=workflow_workspace
@@ -768,12 +785,33 @@ class JobMonitorCompute4PUNCH(JobMonitor):
         except Exception as error:
             logging.exception(f"Could not read the logs of job {c4p_job_id}.")
             logs = f"The job logs could not be read: {error}"
+        if job["JobStatus"] == str(condorJobStatus["Held"]):
+            # Keep the hold visible until output retrieval succeeds.
+            if job_dict.get("stopping"):
+                return
+            try:
+                self.job_manager_cls.remove_job(c4p_connection, c4p_job_id)
+            except Exception:
+                logging.exception(f"Could not remove held job {c4p_job_id}.")
+                return
+        if job["JobStatus"] in (
+            str(condorJobStatus["Held"]),
+            str(condorJobStatus["Removed"]),
+        ):
+            code = job.get("HoldReasonCode")
+            if code:
+                logs += f"\nJob {c4p_job_id} was held with reason code {code}"
+            else:
+                logs += f"\nJob {c4p_job_id} was removed"
         if failed_outputs:
             job_status = "failed"
             logs += "\nThe following outputs could not be stored in the workspace: "
             logs += ", ".join(sorted(failed_outputs))
+        if job_dict.get("stopping"):
+            # Shutdown may have started while reading logs or removing the job.
+            return
         update_job_status(reana_job_id, job_status)
-        job_db[reana_job_id]["deleted"] = True
+        job_dict["deleted"] = True
         store_job_logs(logs=logs, job_id=reana_job_id)
 
 
@@ -785,6 +823,7 @@ def query_c4p_jobs(*backend_job_ids: str, ssh_client: SSHClient):
     :type backend_job_ids: str
     :param ssh_client: SSH client used to communicate with Compute4PUNCH
     """
+    # Free text such as HoldReason can span multiple rows in -af:t output.
     attributes = ("JobStatus", "ClusterId", "ProcId", "ExitCode", "HoldReasonCode")
     attributes_string = " ".join(attributes)
 
