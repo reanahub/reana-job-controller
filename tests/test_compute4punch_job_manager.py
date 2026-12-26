@@ -305,10 +305,8 @@ def test_query_c4p_jobs_keeps_hold_text_out_of_tabular_output():
     assert jobs["2.0"]["ExitCode"] == "0"
 
 
-@pytest.mark.parametrize("failure", ["transfer", "removal", "lost_reply"])
-def test_monitor_handles_held_and_completed_jobs(failure):
-    """Retry a held job without delaying the other jobs in the same poll."""
-    module = "reana_job_controller.job_monitor"
+def _monitor_jobs(*names):
+    """Create a Compute4PUNCH monitor and its running jobs without a thread."""
     monitor_class = JobMonitorCompute4PUNCH.__closure__[0].cell_contents
     monitor = monitor_class.__new__(monitor_class)
     monitor.job_manager_cls = Compute4PUNCHJobManager
@@ -320,10 +318,16 @@ def test_monitor_handles_held_and_completed_jobs(failure):
             "deleted": False,
             "obj": mock.Mock(workflow_workspace="/workspace"),
         }
-        for index, name in enumerate(
-            ("retry", "held", "spooling", "completed"), start=1
-        )
+        for index, name in enumerate(names, start=1)
     }
+    return monitor, job_db
+
+
+@pytest.mark.parametrize("failure", ["transfer", "removal", "lost_reply"])
+def test_monitor_handles_held_and_completed_jobs(failure):
+    """Retry a held job without delaying the other jobs in the same poll."""
+    module = "reana_job_controller.job_monitor"
+    monitor, job_db = _monitor_jobs("retry", "held", "spooling", "completed")
     with (
         mock.patch(f"{module}.SSHClient") as ssh,
         mock.patch(f"{module}.motley_cue_auth_strategy_factory"),
@@ -373,6 +377,64 @@ def test_monitor_handles_held_and_completed_jobs(failure):
         mock.call(logs="output", job_id="completed"),
         mock.call(logs="output\nJob 1.0 was held with reason code 12", job_id="retry"),
     ]
+
+
+@pytest.mark.parametrize(
+    "state, stopped_during",
+    [
+        ("3", "query"),
+        (None, "query"),
+        ("3", "download"),
+        ("5", "download"),
+        ("5", "logs"),
+        ("5", "removal"),
+    ],
+)
+def test_monitor_leaves_stopped_jobs_to_shutdown(state, stopped_during):
+    """Leave a job's status and logs to shutdown, even during a transfer."""
+    module = "reana_job_controller.job_monitor"
+    monitor, job_db = _monitor_jobs("cancelled", "completed")
+    cancelled = job_db["cancelled"]
+    jobs = {"2.0": {"JobStatus": "4", "ExitCode": "0"}}
+    if state:
+        jobs["1.0"] = {"JobStatus": state, "HoldReasonCode": "13"}
+
+    def stop_during(stage, result):
+        def action(*args, **kwargs):
+            if stage == stopped_during:
+                cancelled["stopping"] = True
+                if stage == "download":
+                    # Shutdown finished before the transfer returned.
+                    cancelled.update(status="stopped", deleted=True)
+            return result
+
+        return action
+
+    manager = monitor.job_manager_cls = mock.Mock()
+    manager.get_outputs.side_effect = stop_during("download", [])
+    manager.get_logs.side_effect = stop_during("logs", "output")
+    manager.remove_job.side_effect = stop_during("removal", None)
+    with (
+        mock.patch(f"{module}.SSHClient"),
+        mock.patch(f"{module}.motley_cue_auth_strategy_factory"),
+        mock.patch(f"{module}.query_c4p_jobs", side_effect=stop_during("query", jobs)),
+        mock.patch(f"{module}.update_job_status") as update,
+        mock.patch(f"{module}.store_job_logs") as store,
+        mock.patch(f"{module}.time.sleep", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        monitor.watch_jobs(job_db)
+
+    update.assert_called_once_with("completed", "finished")
+    store.assert_called_once_with(logs="output", job_id="completed")
+    assert cancelled["stopping"]
+    assert cancelled["deleted"] is (stopped_during == "download")
+    assert cancelled["status"] == ("stopped" if cancelled["deleted"] else "running")
+    assert manager.get_outputs.call_count == (1 if stopped_during == "query" else 2)
+    assert manager.get_logs.call_count == (
+        1 if stopped_during in ("query", "download") else 2
+    )
+    assert manager.remove_job.called is (stopped_during == "removal")
 
 
 def test_download_creates_a_missing_workspace(tmp_path):

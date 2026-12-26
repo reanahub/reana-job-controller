@@ -706,6 +706,9 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                 )
                 logging.info(f"Compute4PUNCH JobStatuses: {c4p_job_statuses}")
                 for c4p_job_id, reana_job_id in c4p_job_mapping.items():
+                    if job_db[reana_job_id].get("stopping"):
+                        # Shutdown owns the job's status and logs.
+                        continue
                     job_status = None
                     try:
                         job = c4p_job_statuses[c4p_job_id]
@@ -762,7 +765,8 @@ class JobMonitorCompute4PUNCH(JobMonitor):
         If the connection fails, the job is left to the next iteration. A job
         whose outputs cannot all be stored has failed.
         """
-        workflow_workspace = job_db[reana_job_id]["obj"].workflow_workspace
+        job_dict = job_db[reana_job_id]
+        workflow_workspace = job_dict["obj"].workflow_workspace
         try:
             failed_outputs = self.job_manager_cls.get_outputs(
                 c4p_connection=c4p_connection,
@@ -771,6 +775,8 @@ class JobMonitorCompute4PUNCH(JobMonitor):
             )
         except Exception:
             logging.exception(f"Could not download the outputs of job {c4p_job_id}.")
+            return
+        if job_dict.get("stopping"):
             return
         try:
             logs = self.job_manager_cls.get_logs(
@@ -781,6 +787,8 @@ class JobMonitorCompute4PUNCH(JobMonitor):
             logs = f"The job logs could not be read: {error}"
         if job["JobStatus"] == str(condorJobStatus["Held"]):
             # Keep the hold visible until output retrieval succeeds.
+            if job_dict.get("stopping"):
+                return
             try:
                 self.job_manager_cls.remove_job(c4p_connection, c4p_job_id)
             except Exception:
@@ -799,8 +807,11 @@ class JobMonitorCompute4PUNCH(JobMonitor):
             job_status = "failed"
             logs += "\nThe following outputs could not be stored in the workspace: "
             logs += ", ".join(sorted(failed_outputs))
+        if job_dict.get("stopping"):
+            # Shutdown may have started while reading logs or removing the job.
+            return
         update_job_status(reana_job_id, job_status)
-        job_db[reana_job_id]["deleted"] = True
+        job_dict["deleted"] = True
         store_job_logs(logs=logs, job_id=reana_job_id)
 
 
