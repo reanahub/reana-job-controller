@@ -8,6 +8,7 @@
 
 """Job monitoring wrapper."""
 
+import json
 import logging
 import re
 import threading
@@ -48,7 +49,6 @@ from reana_job_controller.kubernetes_job_manager import KubernetesJobManager
 from reana_job_controller.utils import (
     SSHClient,
     singleton,
-    csv_parser,
     motley_cue_auth_strategy_factory,
 )
 
@@ -704,7 +704,13 @@ class JobMonitorCompute4PUNCH(JobMonitor):
                 c4p_job_statuses = query_c4p_jobs(
                     *c4p_job_mapping.keys(), ssh_client=c4p_connection
                 )
-                logging.info(f"Compute4PUNCH JobStatuses: {c4p_job_statuses}")
+                logging.info(
+                    "Compute4PUNCH JobStatuses: %s",
+                    {
+                        jid: job.get("JobStatus")
+                        for jid, job in c4p_job_statuses.items()
+                    },
+                )
                 for c4p_job_id, reana_job_id in c4p_job_mapping.items():
                     if job_db[reana_job_id].get("stopping"):
                         # Shutdown owns the job's status and logs.
@@ -799,10 +805,14 @@ class JobMonitorCompute4PUNCH(JobMonitor):
             str(condorJobStatus["Removed"]),
         ):
             code = job.get("HoldReasonCode")
-            if code:
-                logs += f"\nJob {c4p_job_id} was held with reason code {code}"
+            if code or job["JobStatus"] == str(condorJobStatus["Held"]):
+                logs += f"\nJob {c4p_job_id} was held"
+                if code:
+                    logs += f" with reason code {code}"
             else:
                 logs += f"\nJob {c4p_job_id} was removed"
+            if job.get("HoldReason"):
+                logs += f": {job['HoldReason']}"
         if failed_outputs:
             job_status = "failed"
             logs += "\nThe following outputs could not be stored in the workspace: "
@@ -823,31 +833,38 @@ def query_c4p_jobs(*backend_job_ids: str, ssh_client: SSHClient):
     :type backend_job_ids: str
     :param ssh_client: SSH client used to communicate with Compute4PUNCH
     """
-    # Free text such as HoldReason can span multiple rows in -af:t output.
-    attributes = ("JobStatus", "ClusterId", "ProcId", "ExitCode", "HoldReasonCode")
-    attributes_string = " ".join(attributes)
+    if not backend_job_ids:
+        return {}
 
-    formatted_backend_job_ids = " ".join(backend_job_ids)
-
-    condor_q_command = f"condor_q {formatted_backend_job_ids} -af:t {attributes_string}"
-    condor_history_command = (
-        f"condor_history {formatted_backend_job_ids} -af:t {attributes_string}"
+    # HoldReason can contain tabs, quotes and newlines. Request JSON so a
+    # reason cannot change the fields or consume another job.
+    attributes = (
+        "JobStatus",
+        "ClusterId",
+        "ProcId",
+        "ExitCode",
+        "HoldReasonCode",
+        "HoldReason",
     )
+    args = f"{' '.join(backend_job_ids)} -json -attributes {','.join(attributes)}"
+    output = ssh_client.exec_command(f"condor_q {args} && condor_history {args}")
 
-    c4p_job_status = ssh_client.exec_command(
-        f"{condor_q_command} && {condor_history_command}"
-    )
-
+    # Keep one SSH round trip. Each command writes its own array, but condor_q
+    # can also write nothing if all the jobs have left the queue.
+    decoder = json.JSONDecoder()
+    output = output.lstrip()
     c4p_queue = {}
-
-    for row in csv_parser(
-        input_csv=c4p_job_status.strip(),
-        fieldnames=attributes,
-        delimiter="\t",
-        replacements=dict(undefined=None),
-    ):
-        row["JobId"] = f"{row['ClusterId']}.{row['ProcId']}"
-        c4p_queue[row["JobId"]] = row
+    while output:
+        ads, end = decoder.raw_decode(output)
+        output = output[end:].lstrip()
+        for ad in ads:
+            # The monitor compares status and exit codes as strings.
+            row = {
+                key: str(ad[key]) if ad.get(key) is not None else None
+                for key in attributes
+            }
+            row["JobId"] = f"{ad['ClusterId']}.{ad['ProcId']}"
+            c4p_queue[row["JobId"]] = row
 
     return c4p_queue
 

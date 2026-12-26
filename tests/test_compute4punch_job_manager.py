@@ -9,6 +9,7 @@
 """Tests of the Compute4PUNCH job manager."""
 
 import functools
+import json
 import os
 from stat import S_IFDIR, S_IFREG
 from unittest import mock
@@ -288,21 +289,43 @@ def test_monitor_finishes_every_completed_job(
     assert logs["second"] == "second"
 
 
-def test_query_c4p_jobs_keeps_hold_text_out_of_tabular_output():
-    """A quoted, multiline hold reason must not consume the next job."""
-
-    def condor_output(command):
-        reason = '\t"transfer\nfailed' if "HoldReason" in command.split() else ""
-        return f"5\t1\t0\tundefined\t13{reason}\n4\t2\t0\t0\tundefined\n"
-
+def test_query_c4p_jobs_skips_empty_poll():
+    """Never query the whole queue or history when the workflow has no jobs."""
     connection = mock.Mock()
-    connection.exec_command.side_effect = condor_output
+    assert query_c4p_jobs(ssh_client=connection) == {}
+    connection.exec_command.assert_not_called()
+
+
+@pytest.mark.parametrize("in_history", [False, True])
+def test_query_c4p_jobs_preserves_hold_text(in_history):
+    """A quoted, multiline hold reason must not consume the next job."""
+    reason = '"transfer"\tfailed\non disk'
+    held = {
+        "ClusterId": 1,
+        "ProcId": 0,
+        "JobStatus": 5,
+        "HoldReasonCode": 13,
+        "HoldReason": reason,
+    }
+    done = {"ClusterId": 2, "ProcId": 0, "JobStatus": 4, "ExitCode": 0}
+    connection = mock.Mock()
+    # condor_q can return an empty string when there are no matching jobs.
+    queue = "" if in_history else json.dumps([held])
+    history = [held, done] if in_history else [done]
+    connection.exec_command.return_value = queue + "\n" + json.dumps(history)
     jobs = query_c4p_jobs("1.0", "2.0", ssh_client=connection)
-    assert (
-        connection.exec_command.call_args.args[0].split().count("HoldReasonCode") == 2
-    )
+    command = connection.exec_command.call_args.args[0]
+    queue_cmd, history_cmd = command.split(" && ")
+    assert queue_cmd.startswith("condor_q 1.0 2.0 ")
+    assert history_cmd.startswith("condor_history 1.0 2.0 ")
+    for part in (queue_cmd, history_cmd):
+        assert "-json" in part.split()
+        assert "HoldReason" in part.split("-attributes ")[1].split(",")
+    assert set(jobs) == {"1.0", "2.0"}
     assert jobs["1.0"]["HoldReasonCode"] == "13"
+    assert jobs["1.0"]["HoldReason"] == reason
     assert jobs["2.0"]["ExitCode"] == "0"
+    assert jobs["2.0"]["HoldReason"] is None
 
 
 def _monitor_jobs(*names):
@@ -321,6 +344,28 @@ def _monitor_jobs(*names):
         for index, name in enumerate(names, start=1)
     }
     return monitor, job_db
+
+
+@pytest.mark.parametrize(
+    "state, reason, expected",
+    [("3", None, "was removed"), ("5", "Disk full", "was held: Disk full")],
+)
+def test_monitor_logs_jobs_without_a_hold_code(state, reason, expected):
+    """A missing hold code does not imply that a job was removed."""
+    module = "reana_job_controller.job_monitor"
+    monitor, job_db = _monitor_jobs("job")
+    job = {"JobStatus": state, "HoldReason": reason, "HoldReasonCode": None}
+    with (
+        mock.patch.object(Compute4PUNCHJobManager, "get_outputs", return_value=[]),
+        mock.patch.object(Compute4PUNCHJobManager, "get_logs", return_value="output"),
+        mock.patch.object(Compute4PUNCHJobManager, "remove_job") as remove,
+        mock.patch(f"{module}.update_job_status") as update,
+        mock.patch(f"{module}.store_job_logs") as store,
+    ):
+        monitor._finish_job(job_db, "job", "1.0", "failed", mock.Mock(), job)
+    assert remove.called is (state == "5")
+    update.assert_called_once_with("job", "failed")
+    store.assert_called_once_with(logs=f"output\nJob 1.0 {expected}", job_id="job")
 
 
 @pytest.mark.parametrize("failure", ["transfer", "removal", "lost_reply"])
@@ -347,7 +392,11 @@ def test_monitor_handles_held_and_completed_jobs(failure):
             remove.side_effect = [EOFError("lost"), "", ""]
         query.return_value = {
             "1.0": {"JobStatus": "5", "HoldReasonCode": "12"},
-            "2.0": {"JobStatus": "5", "HoldReasonCode": "13"},
+            "2.0": {
+                "JobStatus": "5",
+                "HoldReasonCode": "13",
+                "HoldReason": "Transfer failed\nat a/a/b",
+            },
             "3.0": {"JobStatus": "5", "HoldReasonCode": "16"},
             "4.0": {"JobStatus": "4", "ExitCode": "0"},
         }
@@ -373,7 +422,10 @@ def test_monitor_handles_held_and_completed_jobs(failure):
     assert job_db["retry"]["deleted"]
     assert update.call_args == mock.call("retry", "failed")
     assert store.call_args_list == [
-        mock.call(logs="output\nJob 2.0 was held with reason code 13", job_id="held"),
+        mock.call(
+            logs="output\nJob 2.0 was held with reason code 13: Transfer failed\nat a/a/b",
+            job_id="held",
+        ),
         mock.call(logs="output", job_id="completed"),
         mock.call(logs="output\nJob 1.0 was held with reason code 12", job_id="retry"),
     ]
