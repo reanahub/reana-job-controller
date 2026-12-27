@@ -805,14 +805,18 @@ class JobMonitorCompute4PUNCH(JobMonitor):
             str(condorJobStatus["Removed"]),
         ):
             code = job.get("HoldReasonCode")
+            reason = job.get("HoldReason")
+            if code == self.SPOOLING_INPUT_FILES:
+                # Removed jobs can retain a transient hold from input spooling.
+                code, reason = None, None
             if code or job["JobStatus"] == str(condorJobStatus["Held"]):
                 logs += f"\nJob {c4p_job_id} was held"
                 if code:
                     logs += f" with reason code {code}"
             else:
                 logs += f"\nJob {c4p_job_id} was removed"
-            if job.get("HoldReason"):
-                logs += f": {job['HoldReason']}"
+            if reason:
+                logs += f": {reason}"
         if failed_outputs:
             job_status = "failed"
             logs += "\nThe following outputs could not be stored in the workspace: "
@@ -846,7 +850,8 @@ def query_c4p_jobs(*backend_job_ids: str, ssh_client: SSHClient):
         "HoldReasonCode",
         "HoldReason",
     )
-    args = f"{' '.join(backend_job_ids)} -json -attributes {','.join(attributes)}"
+    projection = attributes + ("LastJobStatus", "LastHoldReasonCode", "LastHoldReason")
+    args = f"{' '.join(backend_job_ids)} -json -attributes {','.join(projection)}"
     output = ssh_client.exec_command(f"condor_q {args} && condor_history {args}")
 
     # Keep one SSH round trip. Each command writes its own array, but condor_q
@@ -858,6 +863,16 @@ def query_c4p_jobs(*backend_job_ids: str, ssh_client: SSHClient):
         ads, end = decoder.raw_decode(output)
         output = output[end:].lstrip()
         for ad in ads:
+            # condor_rm can move both hold fields to LastHoldReason*.
+            # A released job can retain them even after it resumes running.
+            if (
+                ad.get("JobStatus") == condorJobStatus["Removed"]
+                and ad.get("LastJobStatus") == condorJobStatus["Held"]
+                and ad.get("HoldReasonCode") is None
+                and not ad.get("HoldReason")
+            ):
+                ad["HoldReasonCode"] = ad.get("LastHoldReasonCode")
+                ad["HoldReason"] = ad.get("LastHoldReason")
             # The monitor compares status and exit codes as strings.
             row = {
                 key: str(ad[key]) if ad.get(key) is not None else None

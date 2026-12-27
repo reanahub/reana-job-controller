@@ -320,10 +320,23 @@ def test_query_c4p_jobs_preserves_hold_text(in_history):
     assert history_cmd.startswith("condor_history 1.0 2.0 ")
     for part in (queue_cmd, history_cmd):
         assert "-json" in part.split()
-        assert "HoldReason" in part.split("-attributes ")[1].split(",")
+        assert {
+            "HoldReason",
+            "HoldReasonCode",
+            "LastJobStatus",
+            "LastHoldReason",
+            "LastHoldReasonCode",
+        } <= set(part.split("-attributes ")[1].split(","))
     assert set(jobs) == {"1.0", "2.0"}
-    assert jobs["1.0"]["HoldReasonCode"] == "13"
-    assert jobs["1.0"]["HoldReason"] == reason
+    assert jobs["1.0"] == {
+        "JobId": "1.0",
+        "ClusterId": "1",
+        "ProcId": "0",
+        "JobStatus": "5",
+        "ExitCode": None,
+        "HoldReasonCode": "13",
+        "HoldReason": reason,
+    }
     assert jobs["2.0"]["ExitCode"] == "0"
     assert jobs["2.0"]["HoldReason"] is None
 
@@ -347,14 +360,21 @@ def _monitor_jobs(*names):
 
 
 @pytest.mark.parametrize(
-    "state, reason, expected",
-    [("3", None, "was removed"), ("5", "Disk full", "was held: Disk full")],
+    "state, code, reason, expected",
+    [
+        ("3", None, None, "was removed"),
+        ("3", "16", None, "was removed"),
+        ("3", "16", "Spooling input data files", "was removed"),
+        ("3", None, "Disk full", "was removed: Disk full"),
+        ("3", "13", "Disk full", "was held with reason code 13: Disk full"),
+        ("5", None, "Disk full", "was held: Disk full"),
+    ],
 )
-def test_monitor_logs_jobs_without_a_hold_code(state, reason, expected):
-    """A missing hold code does not imply that a job was removed."""
+def test_monitor_logs_held_and_removed_jobs(state, code, reason, expected):
+    """Keep terminal hold reasons but ignore stale input spooling on removal."""
     module = "reana_job_controller.job_monitor"
     monitor, job_db = _monitor_jobs("job")
-    job = {"JobStatus": state, "HoldReason": reason, "HoldReasonCode": None}
+    job = {"JobStatus": state, "HoldReason": reason, "HoldReasonCode": code}
     with (
         mock.patch.object(Compute4PUNCHJobManager, "get_outputs", return_value=[]),
         mock.patch.object(Compute4PUNCHJobManager, "get_logs", return_value="output"),
@@ -364,6 +384,52 @@ def test_monitor_logs_jobs_without_a_hold_code(state, reason, expected):
     ):
         monitor._finish_job(job_db, "job", "1.0", "failed", mock.Mock(), job)
     assert remove.called is (state == "5")
+    update.assert_called_once_with("job", "failed")
+    store.assert_called_once_with(logs=f"output\nJob 1.0 {expected}", job_id="job")
+
+
+@pytest.mark.parametrize(
+    "last_status, last_code, current, expected",
+    [
+        (
+            5,
+            13,
+            {"HoldReasonCode": None, "HoldReason": None},
+            "was held with reason code 13: Transfer failed",
+        ),
+        (5, 16, {}, "was removed"),
+        (1, 13, {}, "was removed"),
+        (5, 13, {"HoldReasonCode": 12}, "was held with reason code 12"),
+        (5, 13, {"HoldReason": "Disk full"}, "was removed: Disk full"),
+    ],
+)
+def test_monitor_removed_job_history(last_status, last_code, current, expected):
+    """Recover the last hold only when the job was removed directly from it."""
+    module = "reana_job_controller.job_monitor"
+    monitor, job_db = _monitor_jobs("job")
+    monitor.job_manager_cls = mock.Mock()
+    monitor.job_manager_cls.get_outputs.return_value = []
+    monitor.job_manager_cls.get_logs.return_value = "output"
+    removed = {
+        "ClusterId": 1,
+        "ProcId": 0,
+        "JobStatus": 3,
+        "LastJobStatus": last_status,
+        "LastHoldReasonCode": last_code,
+        "LastHoldReason": "Transfer failed",
+        **current,
+    }
+    with (
+        mock.patch(f"{module}.SSHClient") as ssh,
+        mock.patch(f"{module}.motley_cue_auth_strategy_factory"),
+        mock.patch(f"{module}.update_job_status") as update,
+        mock.patch(f"{module}.store_job_logs") as store,
+        mock.patch(f"{module}.time.sleep", side_effect=KeyboardInterrupt),
+    ):
+        ssh.return_value.exec_command.return_value = json.dumps([removed])
+        with pytest.raises(KeyboardInterrupt):
+            monitor.watch_jobs(job_db)
+    monitor.job_manager_cls.remove_job.assert_not_called()
     update.assert_called_once_with("job", "failed")
     store.assert_called_once_with(logs=f"output\nJob 1.0 {expected}", job_id="job")
 
