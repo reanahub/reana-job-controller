@@ -28,7 +28,7 @@ from typing import List, Tuple
 from reana_commons import workspace as workspace_utils
 from reana_commons.config import REANA_USER_SECRET_MOUNT_PATH
 from reana_db.database import Session
-from reana_db.models import Workflow
+from reana_db.utils import lock_workflows
 
 
 class MultilineFormatter(Formatter):
@@ -87,12 +87,10 @@ def singleton_per_host(cls):
 
 
 def update_workflow_logs(workflow_uuid, log_message):
-    """Update workflow logs."""
+    """Append a message to the logs of a workflow, logging any error."""
     try:
         logging.info("Storing workflow logs: {}".format(workflow_uuid))
-        workflow = Session.query(Workflow).filter_by(id_=workflow_uuid).one_or_none()
-        workflow.logs += "\n" + log_message
-        Session.commit()
+        _append_workflow_logs(workflow_uuid, "\n" + log_message)
     except Exception as e:
         logging.error("Exception while saving logs: {}".format(str(e)), exc_info=True)
 
@@ -118,6 +116,24 @@ def _get_keytab_path(keytab_file):
     return keytab_path
 
 
+def _append_workflow_logs(workflow_uuid, logs):
+    """Append text to the logs of a workflow.
+
+    Lock the workflow first, so that the logs that a concurrent change of the
+    same workflow appends are kept.
+    """
+    try:
+        workflows = lock_workflows([workflow_uuid])
+        if not workflows:
+            raise ValueError(f"Workflow {workflow_uuid} doesn't exist in database.")
+        workflow = workflows[0]
+        workflow.logs = (workflow.logs or "") + logs
+        Session.commit()
+    except Exception:
+        Session.rollback()
+        raise
+
+
 def initialize_krb5_token(workflow_uuid):
     """Create kerberos ticket from mounted keytab_file."""
     cern_user = os.environ.get("CERN_USER")
@@ -136,20 +152,13 @@ def initialize_krb5_token(workflow_uuid):
             subprocess.check_output(cmd)
         except (subprocess.CalledProcessError, ValueError) as err:
             msg = "Kerberos authentication failed: {}".format(err)
-            Workflow.update_workflow_status(
-                db_session=Session,
-                workflow_uuid=workflow_uuid,
-                status=None,
-                new_logs=msg,
-            )
+            _append_workflow_logs(workflow_uuid, msg + "\n")
             logging.error(msg, exc_info=True)
             sys.exit(1)
     else:
         msg = "CERN_USER is not set."
         logging.error(msg, exc_info=True)
-        Workflow.update_workflow_status(
-            db_session=Session, workflow_uuid=workflow_uuid, status=None, new_logs=msg
-        )
+        _append_workflow_logs(workflow_uuid, msg + "\n")
         logging.error(msg, exc_info=True)
 
 

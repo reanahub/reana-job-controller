@@ -9,13 +9,18 @@
 import base64
 import logging
 import os
+import threading
+import time
 from unittest import mock
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from flask import current_app
 from reana_commons.errors import REANAWorkspaceError
+from reana_db.utils import lock_workflows
+from sqlalchemy import create_engine, text
 
 import reana_job_controller.utils as utils
 from reana_job_controller.compute4punch_job_manager import Compute4PUNCHJobManager
@@ -502,7 +507,7 @@ def keytab_mount(tmp_path, monkeypatch):
     """Provide a secrets mount with one dummy keytab file."""
     (tmp_path / "dummy.keytab").write_bytes(b"dummy")
     monkeypatch.setattr(utils, "REANA_USER_SECRET_MOUNT_PATH", str(tmp_path))
-    monkeypatch.setattr(utils.Workflow, "update_workflow_status", mock.Mock())
+    monkeypatch.setattr(utils, "_append_workflow_logs", mock.Mock())
     return tmp_path
 
 
@@ -546,7 +551,7 @@ def test_initialize_krb5_token_rejects_unsafe_values(
             utils.initialize_krb5_token(workflow_uuid="dummy-uuid")
 
     check_output.assert_not_called()
-    utils.Workflow.update_workflow_status.assert_called_once()
+    utils._append_workflow_logs.assert_called_once()
 
 
 def test_read_workspace_text_refuses_links(workspace_with_links):
@@ -637,3 +642,84 @@ def test_replace_workspace_symlink(tmp_path):
         utils.replace_workspace_symlink(str(workspace), "data", "link")
     assert (workspace / "data").is_dir()
     assert not [name for name in os.listdir(workspace) if name.startswith(".reana-")]
+
+
+def _stored_logs(workflow_id):
+    """Return the committed logs of a workflow."""
+    engine = create_engine(current_app.config["SQLALCHEMY_DATABASE_URI"])
+    try:
+        with engine.connect() as connection:
+            return connection.execute(
+                text("SELECT logs FROM __reana.workflow WHERE id_ = :id"),
+                {"id": str(workflow_id)},
+            ).scalar_one()
+    finally:
+        engine.dispose()
+
+
+def test_workflow_logs_are_appended(session, sample_serial_workflow_in_db):
+    """Append a message to the stored logs of a workflow."""
+    workflow = sample_serial_workflow_in_db
+    workflow.logs = "Started."
+    session.commit()
+    utils.update_workflow_logs(workflow.id_, "Job failed.")
+    assert _stored_logs(workflow.id_) == "Started.\nJob failed."
+
+
+def test_workflow_logs_appended_concurrently_are_kept(
+    session, sample_serial_workflow_in_db
+):
+    """Wait for a concurrent change of the workflow and keep its logs."""
+    workflow = sample_serial_workflow_in_db
+    workflow.logs = ""
+    session.commit()
+    workflow_id = workflow.id_
+    uri = current_app.config["SQLALCHEMY_DATABASE_URI"]
+    locked = threading.Event()
+    locking = threading.Event()
+    errors = []
+
+    def append_meanwhile():
+        engine = create_engine(uri)
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "SELECT 1 FROM __reana.workflow WHERE id_ = :id"
+                        " FOR NO KEY UPDATE"
+                    ),
+                    {"id": str(workflow_id)},
+                )
+                locked.set()
+                locking.wait(2)
+                # Let the append reach the lock before changing the logs.
+                time.sleep(0.3)
+                connection.execute(
+                    text(
+                        "UPDATE __reana.workflow SET logs = logs || 'Engine logs.'"
+                        " WHERE id_ = :id"
+                    ),
+                    {"id": str(workflow_id)},
+                )
+        except Exception as error:
+            errors.append(error)
+        finally:
+            locked.set()
+            engine.dispose()
+
+    def lock(workflow_ids):
+        locking.set()
+        return lock_workflows(workflow_ids)
+
+    thread = threading.Thread(target=append_meanwhile)
+    thread.start()
+    try:
+        assert locked.wait(10)
+        with mock.patch.object(utils, "lock_workflows", side_effect=lock):
+            utils.update_workflow_logs(workflow_id, "Job failed.")
+    finally:
+        locking.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert not errors
+    assert _stored_logs(workflow_id) == "Engine logs.\nJob failed."

@@ -38,7 +38,7 @@ extras_require = {
     ],
     "tests": [
         "reana-commons[kubernetes,tests]>=0.95.0a31,<0.96.0",
-        "reana-db[tests]>=0.95.0a17,<0.96.0",
+        "reana-db[tests]>=0.95.0a18,<0.96.0",
     ],
     # NOTE: Paramiko 5 removed GSSAPI/Kerberos support, which the SlurmCERN
     # backend needs for gss_auth SSH to the Slurm head node. Keep Paramiko
@@ -68,7 +68,7 @@ install_requires = [
     "fs>=2.0",
     "marshmallow>=3.5.0,<4.0.0",
     "reana-commons[kubernetes]>=0.95.0a31,<0.96.0",
-    "reana-db>=0.95.0a17,<0.96.0",
+    "reana-db>=0.95.0a18,<0.96.0",
     "retrying>=1.3.3",
 ]
 
