@@ -343,6 +343,21 @@ KUEUE_LOCAL_QUEUE_NAME = "local-queue-job"
 REANA_USER_ID = os.getenv("REANA_USER_ID")
 """User UUID of the owner of the workflow."""
 
+WORKFLOW_UUID_LABEL = "reana.io/workflow-uuid"
+"""Kubernetes label holding the UUID of the workflow of a runtime object."""
+
+USER_UUID_LABEL = "reana.io/user-uuid"
+"""Kubernetes label holding the UUID of the owner of a runtime object."""
+
+JOB_UUID_LABEL = "reana.io/job-uuid"
+"""Kubernetes label holding the REANA job UUID of a user job."""
+
+RUNTIME_LABEL = "reana.io/runtime"
+"""Kubernetes label holding the kind of a runtime object, here ``job``."""
+
+INSTANCE_LABEL = "app.kubernetes.io/instance"
+"""Kubernetes label holding the component prefix of the REANA installation."""
+
 C4P_LOGIN_NODE_HOSTNAME = os.getenv("C4P_LOGIN_NODE", "c4p-login.gridka.de")
 """Hostname of C4P login node used for job management via SSH."""
 

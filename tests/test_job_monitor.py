@@ -662,6 +662,37 @@ def test_kubernetes_monitor_releases_stored_logs(app, mocked_job_managers, store
     assert logs_while_waiting == [None]
 
 
+def test_kubernetes_monitor_watches_only_job_pods_of_its_workflow(
+    app, mocked_job_managers
+):
+    """Watch the job pods of the workflow, not its batch or session pods."""
+    with (
+        mock.patch("reana_job_controller.job_monitor.threading"),
+        mock.patch("reana_job_controller.job_monitor.watch.Watch") as watch,
+        mock.patch(
+            "reana_job_controller.job_monitor.current_k8s_corev1_api_client",
+            mock.Mock(),
+        ),
+        mock.patch(
+            "reana_job_controller.job_monitor.logging.error",
+            side_effect=_StopMonitoring,
+        ),
+    ):
+        watch.return_value.stream.side_effect = RuntimeError("stop")
+        monitor = JobMonitorKubernetes(app=app)
+        with mock.patch.object(
+            monitor, "workflow_uuid", "4f5a1b2c-0000-0000-0000-000000000000"
+        ):
+            with pytest.raises(_StopMonitoring):
+                monitor.watch_jobs({}, app)
+
+    watch.return_value.stream.assert_called_once()
+    assert watch.return_value.stream.call_args.kwargs["label_selector"] == (
+        "reana.io/workflow-uuid=4f5a1b2c-0000-0000-0000-000000000000,"
+        "reana.io/runtime=job,app.kubernetes.io/instance=reana"
+    )
+
+
 @pytest.mark.parametrize("slurm_status", ["COMPLETED", "FAILED"])
 def test_slurm_monitor_releases_stored_logs(
     app, mocked_job_managers, stored_logs, slurm_status

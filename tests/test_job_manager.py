@@ -81,6 +81,9 @@ def test_execute_kubernetes_job(
     expected_image = "docker.io/library/busybox"
     expected_command = "ls"
     monkeypatch.setenv("REANA_USER_ID", str(user0.id_))
+    monkeypatch.setattr(
+        "reana_job_controller.kubernetes_job_manager.REANA_USER_ID", str(user0.id_)
+    )
     job_manager = KubernetesJobManager(
         docker_img=expected_image,
         cmd=expected_command,
@@ -117,6 +120,15 @@ def test_execute_kubernetes_job(
             command = containers[0]["args"]
             container_security_context = containers[0]["securityContext"]
             security_context = body["spec"]["template"]["spec"]["securityContext"]
+            expected_labels = {
+                "reana.io/workflow-uuid": str(workflow_uuid),
+                "reana.io/user-uuid": str(user0.id_),
+                "reana.io/job-uuid": str(created_job.id_),
+                "reana.io/runtime": "job",
+                "app.kubernetes.io/instance": "reana",
+            }
+            assert body["metadata"]["labels"] == expected_labels
+            assert body["spec"]["template"]["metadata"]["labels"] == expected_labels
             assert {"name": env_var_key, "value": env_var_value} in env_vars
             assert image == expected_image
             assert security_context.run_as_user == int(WORKFLOW_RUNTIME_USER_UID)
@@ -158,6 +170,54 @@ def test_execute_kubernetes_job(
                 # custom env + REANA_WORKSPACE + REANA_WORKFLOW_UUID + DASK_SCHEDULER_URI + two secrets
                 assert len(env_vars) == 6
                 assert command == [f"umask 0002; {expected_command}"]
+
+
+def test_execute_kubernetes_job_with_kueue_keeps_runtime_labels(
+    app,
+    session,
+    sample_serial_workflow_in_db,
+    sample_workflow_workspace,
+    user0,
+    kerberos_user_secrets,
+    corev1_api_client_with_user_secrets,
+    monkeypatch,
+):
+    """Put the Kueue queue next to the runtime labels on the Job only."""
+    workflow_uuid = sample_serial_workflow_in_db.id_
+    monkeypatch.setattr(
+        "reana_job_controller.kubernetes_job_manager.KUEUE_ENABLED", True
+    )
+    monkeypatch.setattr(
+        "reana_job_controller.kubernetes_job_manager.REANA_USER_ID", str(user0.id_)
+    )
+    monkeypatch.setenv("REANA_USER_ID", str(user0.id_))
+    job_manager = KubernetesJobManager(
+        docker_img="docker.io/library/busybox",
+        cmd="ls",
+        workflow_uuid=workflow_uuid,
+        workflow_workspace=next(sample_workflow_workspace(str(workflow_uuid))),
+    )
+
+    with (
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager."
+            "current_k8s_batchv1_api_client"
+        ) as kubernetes_client,
+        mock.patch(
+            "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
+            corev1_api_client_with_user_secrets(kerberos_user_secrets),
+        ),
+    ):
+        job_manager.execute()
+
+    body = kubernetes_client.create_namespaced_job.call_args[1]["body"]
+    pod_labels = body["spec"]["template"]["metadata"]["labels"]
+    assert body["metadata"]["labels"] == {
+        **pod_labels,
+        "kueue.x-k8s.io/queue-name": "local-queue-job",
+    }
+    assert pod_labels["reana.io/job-uuid"] == job_manager.job_id
+    assert "kueue.x-k8s.io/queue-name" not in pod_labels
 
 
 def test_slurm_pull_image_reuses_existing_container():
@@ -866,22 +926,28 @@ def test_execute_kubernetes_job_read_only_root_filesystem(
         {"name": "scratch", "hostPath": "/scratch", "readOnly": False},
     ]
 
-    with mock.patch(
-        "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
-    ) as kubernetes_client, mock.patch(
-        "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
-        corev1_api_client_with_user_secrets(empty_user_secrets),
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager."
-        "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
-        read_only,
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager.REANA_JOB_HOSTPATH_MOUNTS",
-        hostpath_mounts,
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager."
-        "REANA_KUBERNETES_JOBS_SCRATCH_VOLUME_SIZE_LIMIT",
-        "2Gi",
+    with (
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
+        ) as kubernetes_client,
+        mock.patch(
+            "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
+            corev1_api_client_with_user_secrets(empty_user_secrets),
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager."
+            "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
+            read_only,
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager.REANA_JOB_HOSTPATH_MOUNTS",
+            hostpath_mounts,
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager."
+            "REANA_KUBERNETES_JOBS_SCRATCH_VOLUME_SIZE_LIMIT",
+            "2Gi",
+        ),
     ):
         backend_job_id = job_manager.execute()
 
@@ -944,19 +1010,24 @@ def test_execute_kubernetes_job_read_only_with_kerberos(
         kerberos=True,
     )
 
-    with mock.patch(
-        "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
-    ) as kubernetes_client, mock.patch(
-        "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
-        corev1_api_client_with_user_secrets(kerberos_user_secrets),
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager."
-        "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
-        True,
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager."
-        "REANA_KUBERNETES_JOBS_SCRATCH_VOLUME_SIZE_LIMIT",
-        "",
+    with (
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
+        ) as kubernetes_client,
+        mock.patch(
+            "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
+            corev1_api_client_with_user_secrets(kerberos_user_secrets),
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager."
+            "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
+            True,
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager."
+            "REANA_KUBERNETES_JOBS_SCRATCH_VOLUME_SIZE_LIMIT",
+            "",
+        ),
     ):
         job_manager.execute()
 
@@ -1040,15 +1111,19 @@ def test_execute_kubernetes_job_read_only_credential_cache_limit(
         **{auth_option: True},
     )
 
-    with mock.patch(
-        "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
-    ) as kubernetes_client, mock.patch(
-        "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
-        corev1_api_client_with_user_secrets(user_secrets),
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager."
-        "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
-        read_only,
+    with (
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
+        ) as kubernetes_client,
+        mock.patch(
+            "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
+            corev1_api_client_with_user_secrets(user_secrets),
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager."
+            "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
+            read_only,
+        ),
     ):
         job_manager.execute()
 
@@ -1105,18 +1180,23 @@ def test_execute_kubernetes_job_read_only_hostpath_replaces_scratch(
         },
     ]
 
-    with mock.patch(
-        "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
-    ) as kubernetes_client, mock.patch(
-        "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
-        corev1_api_client_with_user_secrets(empty_user_secrets),
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager."
-        "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
-        True,
-    ), mock.patch(
-        "reana_job_controller.kubernetes_job_manager.REANA_JOB_HOSTPATH_MOUNTS",
-        hostpath_mounts,
+    with (
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager.current_k8s_batchv1_api_client"
+        ) as kubernetes_client,
+        mock.patch(
+            "reana_commons.k8s.secrets.current_k8s_corev1_api_client",
+            corev1_api_client_with_user_secrets(empty_user_secrets),
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager."
+            "REANA_KUBERNETES_JOBS_READ_ONLY_ROOT_FILESYSTEM",
+            True,
+        ),
+        mock.patch(
+            "reana_job_controller.kubernetes_job_manager.REANA_JOB_HOSTPATH_MOUNTS",
+            hostpath_mounts,
+        ),
     ):
         job_manager.execute()
 

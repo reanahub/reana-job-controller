@@ -16,12 +16,18 @@ import traceback
 from typing import Optional, Dict
 
 from kubernetes import client, watch
-from reana_commons.config import REANA_RUNTIME_KUBERNETES_NAMESPACE
+from reana_commons.config import (
+    REANA_COMPONENT_PREFIX,
+    REANA_RUNTIME_KUBERNETES_NAMESPACE,
+)
 from reana_commons.k8s.api_client import current_k8s_corev1_api_client
 from reana_db.database import Session
 from reana_db.models import Job, JobStatus
 
 from reana_job_controller.config import (
+    INSTANCE_LABEL,
+    RUNTIME_LABEL,
+    WORKFLOW_UUID_LABEL,
     COMPUTE_BACKENDS,
     HTCONDOR_MAX_MISSING_CHECKS,
     HTCONDOR_POLL_INTERVAL,
@@ -252,7 +258,11 @@ class JobMonitorKubernetes(JobMonitor):
                 for event in w.stream(
                     current_k8s_corev1_api_client.list_namespaced_pod,
                     namespace=REANA_RUNTIME_KUBERNETES_NAMESPACE,
-                    label_selector=f"reana-run-job-workflow-uuid={self.workflow_uuid}",
+                    label_selector=(
+                        f"{WORKFLOW_UUID_LABEL}={self.workflow_uuid},"
+                        f"{RUNTIME_LABEL}=job,"
+                        f"{INSTANCE_LABEL}={REANA_COMPONENT_PREFIX}"
+                    ),
                 ):
                     logging.info("New Pod event received: {0}".format(event["type"]))
                     job_pod = event["object"]

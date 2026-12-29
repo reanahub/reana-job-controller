@@ -17,6 +17,7 @@ from kubernetes import client
 from kubernetes.client.models.v1_delete_options import V1DeleteOptions
 from kubernetes.client.rest import ApiException
 from reana_commons.config import (
+    REANA_COMPONENT_PREFIX,
     K8S_CERN_EOS_AVAILABLE,
     K8S_CERN_EOS_MOUNT_CONFIGURATION,
     K8S_USE_SECURITY_CONTEXT,
@@ -71,6 +72,11 @@ from reana_job_controller.config import (
     REANA_USER_ID,
     KUEUE_ENABLED,
     KUEUE_LOCAL_QUEUE_NAME,
+    INSTANCE_LABEL,
+    JOB_UUID_LABEL,
+    RUNTIME_LABEL,
+    USER_UUID_LABEL,
+    WORKFLOW_UUID_LABEL,
 )
 from reana_job_controller.errors import ComputingBackendSubmissionError
 from reana_job_controller.job_manager import JobManager
@@ -263,10 +269,23 @@ class KubernetesJobManager(JobManager):
             self._secrets = UserSecretsStore.fetch(REANA_USER_ID)
         return self._secrets
 
+    def _runtime_labels(self):
+        """Return the Kubernetes labels of the job and of its pod."""
+        return {
+            WORKFLOW_UUID_LABEL: str(self.workflow_uuid),
+            USER_UUID_LABEL: REANA_USER_ID,
+            JOB_UUID_LABEL: self.job_id,
+            RUNTIME_LABEL: "job",
+            INSTANCE_LABEL: REANA_COMPONENT_PREFIX,
+        }
+
     @JobManager.execution_hook
     def execute(self):
         """Execute a job in Kubernetes."""
         backend_job_id = build_unique_component_name("run-job")
+        job_labels = self._runtime_labels()
+        if KUEUE_ENABLED:
+            job_labels["kueue.x-k8s.io/queue-name"] = KUEUE_LOCAL_QUEUE_NAME
 
         self.job = {
             "kind": "Job",
@@ -274,11 +293,7 @@ class KubernetesJobManager(JobManager):
             "metadata": {
                 "name": backend_job_id,
                 "namespace": REANA_RUNTIME_KUBERNETES_NAMESPACE,
-                "labels": (
-                    {"kueue.x-k8s.io/queue-name": KUEUE_LOCAL_QUEUE_NAME}
-                    if KUEUE_ENABLED
-                    else {}
-                ),
+                "labels": job_labels,
             },
             "spec": {
                 "backoffLimit": KubernetesJobManager.MAX_NUM_JOB_RESTARTS,
@@ -286,10 +301,7 @@ class KubernetesJobManager(JobManager):
                 "template": {
                     "metadata": {
                         "name": backend_job_id,
-                        "labels": {
-                            "reana-run-job-workflow-uuid": self.workflow_uuid,
-                            "user-uuid": REANA_USER_ID,
-                        },
+                        "labels": self._runtime_labels(),
                     },
                     "spec": {
                         "automountServiceAccountToken": False,
