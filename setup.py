@@ -100,7 +100,7 @@ setup(
             "openapi = reana_job_controller.cli:openapi",
         ],
     },
-    python_requires=">=3.8",
+    python_requires=">=3.12",
     extras_require=extras_require,
     install_requires=install_requires,
     classifiers=[
